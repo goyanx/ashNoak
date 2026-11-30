@@ -908,16 +908,10 @@ def main():
     for d in (SPRITES, BACKGROUNDS, TILES):
         os.makedirs(d, exist_ok=True)
 
-    build_humanoid(KNIGHT_TORSO, KNIGHT_LEGS_IDLE, KNIGHT_LEGS_STRIDE, KNIGHT_TORSO_ATK,
-                   KNIGHT_PAL, os.path.join(SPRITES, "knight.png"), with_attack=True)
-    build_humanoid(KNIGHT_TORSO, KNIGHT_LEGS_IDLE, KNIGHT_LEGS_STRIDE, KNIGHT_TORSO_ATK,
-                   RAIDER_PAL, os.path.join(SPRITES, "raider.png"), with_attack=True)
-    build_humanoid(KNIGHT_TORSO, KNIGHT_LEGS_IDLE, KNIGHT_LEGS_STRIDE, KNIGHT_TORSO_ATK,
-                   CULTIST_PAL, os.path.join(SPRITES, "cultist.png"), with_attack=True)
-    build_humanoid(PRINCESS_TORSO, PRINCESS_LEGS_A, PRINCESS_LEGS_B, PRINCESS_TORSO,
-                   PRINCESS_PAL, os.path.join(SPRITES, "princess.png"), with_attack=False)
-    build_dragon(os.path.join(SPRITES, "dragon.png"))
-    build_wolf(os.path.join(SPRITES, "wolf.png"))
+    # Larger cast (32x48 humanoids, scaled beasts) plus the JSON layouts.
+    # The old grid builders remain below for reference but are not shipped.
+    from figure import build_cast
+    build_cast(SPRITES)
     build_embrace()
 
     for name, rows, w, h in (("heart", HEART, 8, 6), ("fireball", FIREBALL, 8, 6),
@@ -935,6 +929,12 @@ def main():
 
     build_props()
     build_rooms()
+    try:
+        pygame.display.set_mode((1, 1))
+        from render_preview import write_previews
+        write_previews()
+    except Exception as exc:  # previews are for the owner; art still shipped
+        print("preview skipped:", exc)
     print("done.")
 
 

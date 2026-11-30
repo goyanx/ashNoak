@@ -12,7 +12,8 @@ import pygame
 from .settings import ASSETS, IH, IW
 
 FLOOR_TOP = 122
-FLOOR_BOT = IH - 8
+# Feet stay above the bottom bar (26px) so a 48px-tall body remains visible.
+FLOOR_BOT = IH - 26
 ARCHETYPES = ["exterior", "hall", "crypt", "hall", "exterior", "lair"]
 
 ROOM_NAMES = {
@@ -97,7 +98,7 @@ class Room:
         xs = rng.sample(range(50, IW - 50, 30), min(4, len(pool)))
         for kind, x in zip(pool, sorted(xs)):
             img = art["sprites"]["props"][kind]
-            feet = rng.randrange(FLOOR_TOP + 12, FLOOR_TOP + 34)
+            feet = rng.randrange(FLOOR_TOP + 8, FLOOR_BOT + 1)
             self.hotspots.append(Hotspot(kind, img, x, feet))
 
     def hotspot_at(self, pos):

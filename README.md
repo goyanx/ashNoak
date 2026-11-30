@@ -158,6 +158,61 @@ after about five seconds, a fallback line plays so the attempt does not die
 on "you try the...". The model's own narration still queues if it shows up
 later. Blood stays where it was spilled.
 
+## Pixel sheets (Pixelorama)
+
+Characters are a uniform grid plus a JSON layout next to the PNG. The
+generator writes both. To replace one with art from Pixelorama, export a
+PNG of the same grid and drop it in `assets/sprites/overrides/` — that
+folder wins over the generated file. Include a matching `.json` when the
+frame size or the row order changes; if you only replace the pixels and
+keep the generated layout, the JSON can be omitted.
+
+| Sheet | Frame | Columns | What each row is |
+|---|---|---|---|
+| knight, princess, raider, cultist | 32×48 | 8 | idle, walk, talk, attack, hurt — and for each of those, side then front then back |
+| wolf | 48×32 | 8 | idle, walk, talk, attack, hurt (side only; the game flips it) |
+| dragon | 72×48 | 8 | idle, walk, talk, attack, hurt (side only) |
+
+Shorter clips leave the unused cells in the row empty. The foot pivot is
+the point the game plants on the floor (`pivot` in the JSON, usually the
+bottom center). Side views are drawn facing right.
+
+```json
+{
+  "name": "knight",
+  "frame_w": 32,
+  "frame_h": 48,
+  "pivot": [16, 47],
+  "directions": ["side", "front", "back"],
+  "flip_side": true,
+  "animations": {
+    "walk": {
+      "frames": 8,
+      "fps": 12,
+      "stride": 40,
+      "loop": true,
+      "rows": {"side": 3, "front": 4, "back": 5}
+    }
+  }
+}
+```
+
+`fps` is the playback rate for idle, talk, attack and hurt. Optional
+`durations` is a list of seconds, one per frame, and replaces `fps` when
+you need a held contact pose. `stride` is how many pixels one full walk
+cycle covers. The game picks the walk frame from distance traveled, so
+the feet stay planted when a character speeds up. Attack and hurt play
+once (`loop: false`).
+
+Regenerate the fallback art (and the previews under `docs/`) with:
+
+```
+python assets/generate_assets.py
+```
+
+`docs/sprites_preview.png` is every animation. `docs/walk_cycles.gif` is
+the side-view walk.
+
 ## Configuration — `config.json`
 
 | Key | Meaning |

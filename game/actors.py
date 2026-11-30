@@ -1,5 +1,10 @@
-"""Walkers for the adventure stage: player, companions, foes. Feet-anchored,
-y-sorted by the engine, movement is click-to-walk."""
+"""Walkers for the adventure stage: player, companions, foes. Feet-anchored
+on the sheet pivot, y-sorted by the engine, movement is click-to-walk.
+
+Side views flip. Front is toward the camera (increasing y) and back is
+away from it. Walk frames follow distance traveled so a faster stride
+rate does not skate the feet.
+"""
 import random
 from dataclasses import dataclass
 
@@ -7,6 +12,7 @@ import pygame
 
 from .rooms import FLOOR_BOT, FLOOR_TOP
 from .settings import IW
+from .spritekit import anim_duration, facing_from_delta, frame_index, walk_frame
 
 
 @dataclass
@@ -22,14 +28,19 @@ class Actor:
     def __init__(self, frames, x, y, scale=1):
         self.frames = frames
         self.scale = scale
-        self.x, self.y = float(x), float(y)  # feet position
+        self.x, self.y = float(x), float(y)  # feet / pivot position
         self.tx, self.ty = self.x, self.y
-        self.facing = 1
+        self.facing = 1          # 1 right, -1 left; side view only
+        self.direction = "side"  # side | front | back
         self.hp = self.max_hp
         self.hurt_t = 0.0
+        self.hurt_total = 0.45
         self.anim_t = random.random() * 10
+        self.walk_dist = 0.0
         self.dead = False
         self.attack_t = 0.0
+        self.attack_total = 0.3
+        self.talking = False
 
     @property
     def moving(self):
@@ -55,57 +66,124 @@ class Actor:
             step = min(self.speed * dt, dist)
             self.x += dx / dist * step
             self.y += dy / dist * step
-            if abs(dx) > 1:
-                self.facing = 1 if dx > 0 else -1
+            self.walk_dist += step
+            faced = facing_from_delta(dx, dy)
+            if faced:
+                self.direction, flip = faced
+                if self.direction == "side":
+                    self.facing = flip
+
+    def begin_attack(self):
+        """Play the whole swing, timed from the sheet when it has one."""
+        self.attack_total = self._clip_length("attack", 0.32)
+        self.attack_t = self.attack_total
 
     def hurt(self, dmg):
         if self.hurt_t > 0 or self.dead:
             return False
         self.hp -= dmg
-        self.hurt_t = 0.55
+        self.hurt_total = self._clip_length("hurt", 0.45)
+        self.hurt_t = self.hurt_total
         if self.hp <= 0:
             self.dead = True
         return True
+
+    def _clip_length(self, anim, fallback):
+        frames = self.frames
+        if hasattr(frames, "has") and frames.has(anim):
+            return anim_duration(frames.spec(anim))
+        return fallback
 
     def dist_to(self, other):
         return ((self.x - other.x) ** 2 + (self.y - other.y) ** 2) ** 0.5
 
     # ------------------------------------------------------------ drawing
 
-    def current_frame(self):
-        f = self.frames
-        if self.hurt_t > 0.4 and "hurt" in f:
-            return f["hurt"]
-        if self.attack_t > 0 and "attack" in f:
-            return f["attack"]
-        if self.moving:
-            key = "walk0" if int(self.anim_t * 7) % 2 else "walk1"
-            if key not in f:  # wolf sheet
-                key = "run0" if int(self.anim_t * 8) % 2 else "run1"
-            return f.get(key, f.get("idle0", f.get("idle")))
-        for key in ("idle0", "idle"):
-            if key in f:
-                if key == "idle0" and int(self.anim_t * 2) % 2 and "idle1" in f:
-                    return f["idle1"]
-                return f[key]
-        return next(iter(f.values()))
+    def _anim_name(self):
+        frames = self.frames
+        if not hasattr(frames, "has"):
+            return None
+        if self.hurt_t > 0 and frames.has("hurt"):
+            return "hurt"
+        if self.attack_t > 0 and frames.has("attack"):
+            return "attack"
+        if self.moving and frames.has("walk"):
+            return "walk"
+        if self.talking and frames.has("talk"):
+            return "talk"
+        if frames.has("idle"):
+            return "idle"
+        return None
 
-    def draw(self, surf):
+    def current_frame(self):
+        frames = self.frames
+        anim = self._anim_name()
+        if anim is None:
+            # bare dict of surfaces (tests, or a sheet from before layouts)
+            return _legacy_frame(frames, self)
+        spec = frames.spec(anim)
+        direction = frames.direction(anim, self.direction)
+        if anim == "walk":
+            index = walk_frame(self.walk_dist, spec["frames"], spec.get("stride") or 32)
+        elif anim == "attack":
+            elapsed = self.attack_total - self.attack_t
+            index = frame_index(elapsed, spec["frames"], spec["fps"], spec.get("durations"), loop=False)
+        elif anim == "hurt":
+            elapsed = self.hurt_total - self.hurt_t
+            index = frame_index(elapsed, spec["frames"], spec["fps"], spec.get("durations"), loop=False)
+        else:
+            index = frame_index(self.anim_t, spec["frames"], spec["fps"], spec.get("durations"), loop=spec.get("loop", True))
+        return frames.frame(anim, index, direction)
+
+    def _blit_image(self):
         img = self.current_frame()
         if self.scale != 1:
             img = pygame.transform.scale_by(img, self.scale)
-        if self.facing < 0:
+        flip = self.facing < 0 and getattr(self.frames, "flip_side", True) and self.direction == "side"
+        if flip:
             img = pygame.transform.flip(img, True, False)
-        r = img.get_rect(midbottom=(int(self.x), int(self.y)))
-        surf.blit(img, r.topleft)
-        return r
+        return img, flip
+
+    def _topleft(self, img, flipped):
+        pivot = getattr(self.frames, "pivot", None)
+        if not pivot:
+            return int(self.x - img.get_width() / 2), int(self.y - img.get_height())
+        px, py = pivot[0] * self.scale, pivot[1] * self.scale
+        if flipped:
+            px = img.get_width() - px
+        return int(self.x - px), int(self.y - py)
+
+    def draw(self, surf):
+        img, flipped = self._blit_image()
+        x, y = self._topleft(img, flipped)
+        shadow_w = max(6, img.get_width() // 2)
+        shadow = pygame.Surface((shadow_w, 3), pygame.SRCALPHA)
+        pygame.draw.ellipse(shadow, (0, 0, 0, 80), shadow.get_rect())
+        surf.blit(shadow, (int(self.x - shadow_w / 2), int(self.y - 1)))
+        surf.blit(img, (x, y))
+        return pygame.Rect(x, y, img.get_width(), img.get_height())
 
     @property
     def rect(self):
-        img = self.current_frame()
-        w = img.get_width() * self.scale
-        h = img.get_height() * self.scale
-        return pygame.Rect(int(self.x - w / 2), int(self.y - h), w, h)
+        img, flipped = self._blit_image()
+        x, y = self._topleft(img, flipped)
+        return pygame.Rect(x, y, img.get_width(), img.get_height())
+
+
+def _legacy_frame(frames, actor):
+    """Dict-of-surfaces fallback so a partial sheet still draws."""
+    if actor.hurt_t > 0.4 and "hurt" in frames:
+        return frames["hurt"]
+    if actor.attack_t > 0 and "attack" in frames:
+        return frames["attack"]
+    if actor.moving:
+        for a, b in (("walk0", "walk1"), ("run0", "run1")):
+            if a in frames:
+                return frames[a] if int(actor.anim_t * 7) % 2 == 0 else frames.get(b, frames[a])
+    for key in ("idle0", "idle"):
+        if key in frames:
+            return frames[key]
+    return next(iter(frames.values()))
 
 
 class Player(Actor):
@@ -131,16 +209,16 @@ class Player(Actor):
 
 class Foe(Actor):
     STATS = {
-        "raider":  {"hp": 4, "dmg": 1, "speed": 34, "reach": 14, "cool": 1.6},
-        "wolf":    {"hp": 3, "dmg": 1, "speed": 62, "reach": 12, "cool": 1.2},
-        "cultist": {"hp": 3, "dmg": 1, "speed": 28, "reach": 16, "cool": 2.0},
-        "dragon":  {"hp": 30, "dmg": 2, "speed": 26, "reach": 34, "cool": 2.2},
+        "raider":  {"hp": 4, "dmg": 1, "speed": 34, "reach": 22, "cool": 1.6},
+        "wolf":    {"hp": 3, "dmg": 1, "speed": 62, "reach": 20, "cool": 1.2},
+        "cultist": {"hp": 3, "dmg": 1, "speed": 28, "reach": 24, "cool": 2.0},
+        "dragon":  {"hp": 30, "dmg": 2, "speed": 26, "reach": 46, "cool": 2.2},
     }
 
     def __init__(self, frames, kind, x, y):
         st = self.STATS[kind]
         self.max_hp = st["hp"]
-        super().__init__(frames, x, y, scale=2 if kind == "dragon" else 1)
+        super().__init__(frames, x, y, scale=1)
         self.kind = kind
         self.dmg = st["dmg"]
         self.speed = st["speed"]
@@ -159,6 +237,6 @@ class Foe(Actor):
             self.facing = 1 if player.x > self.x else -1
             if self.swing_t <= 0:
                 self.swing_t = self.cool
-                self.attack_t = 0.25
+                self.begin_attack()
                 return True
         return False

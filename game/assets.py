@@ -1,20 +1,17 @@
-"""Load and slice the generated pixel art. Run assets/generate_assets.py first
-(main.py does it automatically if the PNGs are missing)."""
+"""Load and slice pixel art. Run assets/generate_assets.py first
+(main.py does it automatically if the PNGs are missing).
+
+Character sheets are a uniform grid plus a JSON layout. A pair dropped in
+assets/sprites/overrides/ replaces the generated art. See the README.
+"""
 import os
 
 import pygame
 
 from .settings import ASSETS
+from .spritekit import load_sprite, resolve_sheet
 
-FRAME_LAYOUTS = {
-    # name: (frame_w, frame_h, frame names in sheet order)
-    "knight":   (16, 24, ["idle0", "idle1", "walk0", "walk1", "attack", "hurt"]),
-    "raider":   (16, 24, ["idle0", "idle1", "walk0", "walk1", "attack", "hurt"]),
-    "cultist":  (16, 24, ["idle0", "idle1", "walk0", "walk1", "attack", "hurt"]),
-    "princess": (16, 24, ["idle0", "idle1", "walk0", "walk1", "hurt"]),
-    "dragon":   (48, 32, ["idle", "fly0", "fly1", "breathe"]),
-    "wolf":     (24, 16, ["run0", "run1"]),
-}
+CAST = ("knight", "princess", "raider", "cultist", "dragon", "wolf")
 SINGLES = ["heart", "fireball", "bolt", "flag"]
 PROPS = ["chest", "corpse", "altar", "barrel", "bookshelf", "brazier",
          "statue", "bones", "door", "well", "bed"]
@@ -49,12 +46,9 @@ def load_intimacy_frames():
 
 def load_all():
     art = {"sprites": {}, "backgrounds": {}, "tiles": {}}
-    for name, (fw, fh, labels) in FRAME_LAYOUTS.items():
-        sheet = pygame.image.load(os.path.join(ASSETS, "sprites", name + ".png")).convert_alpha()
-        frames = {}
-        for i, label in enumerate(labels):
-            frames[label] = sheet.subsurface(pygame.Rect(i * fw, 0, fw, fh))
-        art["sprites"][name] = frames
+    for name in CAST:
+        png, meta = resolve_sheet(name, ASSETS)
+        art["sprites"][name] = load_sprite(png, meta)
     for name in SINGLES:
         art["sprites"][name] = pygame.image.load(
             os.path.join(ASSETS, "sprites", name + ".png")).convert_alpha()

@@ -1,0 +1,57 @@
+{
+  "name": "wolf",
+  "frame_w": 48,
+  "frame_h": 32,
+  "pivot": [
+    28,
+    31
+  ],
+  "directions": [
+    "side"
+  ],
+  "flip_side": true,
+  "columns": 8,
+  "animations": {
+    "idle": {
+      "frames": 6,
+      "fps": 6,
+      "loop": true,
+      "rows": {
+        "side": 0
+      }
+    },
+    "walk": {
+      "frames": 8,
+      "fps": 10,
+      "loop": true,
+      "rows": {
+        "side": 1
+      },
+      "stride": 36
+    },
+    "talk": {
+      "frames": 4,
+      "fps": 8,
+      "loop": true,
+      "rows": {
+        "side": 2
+      }
+    },
+    "attack": {
+      "frames": 4,
+      "fps": 12,
+      "loop": false,
+      "rows": {
+        "side": 3
+      }
+    },
+    "hurt": {
+      "frames": 3,
+      "fps": 10,
+      "loop": false,
+      "rows": {
+        "side": 4
+      }
+    }
+  }
+}

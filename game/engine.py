@@ -56,6 +56,17 @@ KEY_HELP = [
 ]
 
 
+def _blit_feet(surf, sprite, x, y, direction="side"):
+    """Menu helper: plant a sheet on its pivot."""
+    if hasattr(sprite, "frame"):
+        img = sprite.frame("idle", 0, direction)
+        px, py = sprite.pivot
+    else:
+        img = sprite.get("idle0", sprite.get("idle"))
+        px, py = img.get_width() // 2, img.get_height() - 1
+    surf.blit(img, (int(x - px), int(y - py)))
+
+
 def synth(f0, f1, dur, vol=0.2, noise=False, sr=22050):
     n = int(sr * dur)
     buf = array.array("h")
@@ -322,7 +333,7 @@ class Game:
         self.player = Player(spr["knight"], 60, FLOOR_TOP + 28)
         self.princess = Actor(spr["princess"], 90, FLOOR_TOP + 24)
         self.princess_room = 0
-        self.dragon_actor = Actor(spr["dragon"], IW - 90, FLOOR_TOP + 30, scale=2)
+        self.dragon_actor = Actor(spr["dragon"], IW - 90, FLOOR_TOP + 30)
         self.dragon_room = None  # None = away
         self.foes = {}           # room index -> [Foe]
         self.particles = []
@@ -700,6 +711,7 @@ class Game:
         # fallback before its timer can speak over them.
         self.drain_director()
         self._note_director_status()
+        self._sync_talk()
         fallback = self.item_grace.tick(dt)
         if fallback and getattr(self, "dialogue", None):
             self.dialogue.push("narrator", fallback)
@@ -755,6 +767,18 @@ class Game:
             self.complete_beat()
         self.drain_director()
         self.update_snapshot(room_foes)
+
+    def _sync_talk(self):
+        """The body on screen gestures while its line is up."""
+        speaker = ""
+        if getattr(self, "dialogue", None) and self.dialogue.current:
+            speaker = self.dialogue.current[0]
+        if getattr(self, "player", None):
+            self.player.talking = speaker == "knight"
+        if getattr(self, "princess", None):
+            self.princess.talking = speaker == "princess"
+        if getattr(self, "dragon_actor", None):
+            self.dragon_actor.talking = speaker == "dragon"
 
     def drain_director(self):
         for call in self.director.drain():
@@ -892,8 +916,9 @@ class Game:
             self.try_exit(target[1])
 
     def attack(self, f):
-        self.player.attack_t = 0.2
+        self.player.begin_attack()
         self.player.facing = 1 if f.x > self.player.x else -1
+        self.player.direction = "side"
         self.sfx["slash"].play()
         dmg = 2 + (1 if random.random() < self.player.stats["vigor"] * 0.06 else 0)
         if f.hurt(dmg):
@@ -1065,9 +1090,9 @@ class Game:
         s.blit(self.fonts.text("a story directed by a machine that dreams", (140, 145, 165)), (62, 50))
         spr = self.art["sprites"]
         bobby = int(math.sin(t * 3) * 2)
-        s.blit(pygame.transform.scale_by(spr["knight"]["idle0"], 2), (86, 86 + bobby))
-        s.blit(pygame.transform.scale_by(spr["princess"]["idle0"], 2), (146, 86 - bobby))
-        s.blit(pygame.transform.scale_by(spr["dragon"]["idle"], 2), (190, 74 + bobby))
+        _blit_feet(s, spr["knight"], 70, 132 + bobby)
+        _blit_feet(s, spr["princess"], 128, 132 - bobby, direction="front")
+        _blit_feet(s, spr["dragon"], 236, 134 + bobby)
         status_of = getattr(self.client, "menu_status", None)
         if callable(status_of):
             status, online = status_of()
