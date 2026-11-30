@@ -1,3 +1,4 @@
 pygame-ce>=2.5
 requests>=2.31
 pyttsx3>=2.90
+pytest>=8

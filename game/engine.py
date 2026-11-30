@@ -12,7 +12,7 @@ import sys
 
 import pygame
 
-from agent.director import Director
+from agent.director import Director, ItemGrace
 from agent.ollama_client import OllamaClient
 from agent.storyforge import StoryForge
 from agent.trace import TRACE
@@ -46,6 +46,7 @@ KEY_HELP = [
     ("  E", "skip the current dialogue line"),
     ("  TAB (hold)", "the story beats so far"),
     ("  ` / ~", "console — talk to the game master"),
+    ("  F3", "director debug — raw reply, tools, errors"),
     ("  F5", "force the game master to act now"),
     ("  F6", "save the story (quicksave)"),
     ("  F7", "load the saved story"),
@@ -97,6 +98,9 @@ class Game:
         self.forge = StoryForge(self.client, CONFIG)
         self.forge.start()
         self.director = Director(self.client, CONFIG)
+        self.item_grace = ItemGrace()
+        self.debug_open = False
+        self._seen_director_status = None
         self.select = StorySelect(self.fonts)
         self.models = ModelSelect(self.fonts)
         self.console = Console(self.fonts)
@@ -204,6 +208,10 @@ class Game:
                 self.load_game()
             elif key == pygame.K_e:
                 self.dialogue.skip()
+            elif key == pygame.K_F3:
+                self.debug_open = not self.debug_open
+                state = "on" if self.debug_open else "off"
+                self.console.log(f"* F3 — director debug {state}", (140, 145, 165))
             elif key == pygame.K_F5:
                 self.director.request_tick("the player demands the story move", force=True)
                 self.console.log("* F5 — director tick requested", (140, 145, 165))
@@ -333,6 +341,7 @@ class Game:
         self.set_default_objective()
         for line in story["opening_lines"]:
             self.dialogue.push(line["speaker"], line["text"])
+        self.item_grace.cancel()
         self.director.start(story)
         self.director.remember(f"Story began in {self.stage.room.name}. "
                                f"Opening promise: {story['promise']}")
@@ -535,6 +544,8 @@ class Game:
 
     def dispatch(self, call):
         tool, a = call["tool"], call["args"]
+        # Any real call is an answer to a pending item use.
+        self.item_grace.cancel()
         if tool in ("say", "narrate"):
             gist = f'{a.get("speaker", "narrator")}: {str(a.get("text", ""))[:90]}'
         else:
@@ -544,10 +555,14 @@ class Game:
                   room=self.stage.room.name)
         try:
             if tool == "say":
-                self.dialogue.push(str(a.get("speaker", "narrator")).lower()[:16],
-                                   str(a.get("text", ""))[:600])
+                text = str(a.get("text", "")).strip()
+                if text:
+                    self.dialogue.push(str(a.get("speaker", "narrator")).lower()[:16],
+                                       text[:600])
             elif tool == "narrate":
-                self.dialogue.push("narrator", str(a.get("text", ""))[:600])
+                text = str(a.get("text", "")).strip()
+                if text:
+                    self.dialogue.push("narrator", text[:600])
             elif tool == "offer_choices":
                 opts = a.get("options", [])
                 if isinstance(opts, str):
@@ -676,6 +691,13 @@ class Game:
     # ================================================================ play update
 
     def update_play(self, dt, click, rclick):
+        # Answers that arrived since the last frame cancel the item-use
+        # fallback before its timer can speak over them.
+        self.drain_director()
+        self._note_director_status()
+        fallback = self.item_grace.tick(dt)
+        if fallback and getattr(self, "dialogue", None):
+            self.dialogue.push("narrator", fallback)
         # an intimate scene owns the screen until it resolves
         if self.scene:
             self.update_intimacy(dt)
@@ -732,6 +754,19 @@ class Game:
     def drain_director(self):
         for call in self.director.drain():
             self.dispatch(call)
+
+    def _note_director_status(self):
+        """Log a bad turn once, so a green lamp is not the only signal."""
+        status = self.director.status
+        if status == self._seen_director_status:
+            return
+        self._seen_director_status = status
+        if status == "parse_failed":
+            self.console.log("* game master reply could not be read — F3 for the raw text",
+                             (210, 80, 170))
+        elif status == "error":
+            err = (self.director.debug or {}).get("error") or "no reply"
+            self.console.log(f"* game master error: {err}", (200, 70, 60))
 
     # ------------------------------------------------------------ mouse
 
@@ -825,6 +860,7 @@ class Game:
                     f"Kael USED the item '{item.name}' on the {h.kind} in {room.name}. "
                     "Decide what happens; narrate it.")
                 self.director.request_tick("an item was used", force=True)
+                self.item_grace.arm(item.name, h.kind)
             else:
                 self.beat_searches += 1
                 self.dialogue.push("narrator", h.examine_line())
@@ -1061,6 +1097,42 @@ class Game:
         self.dialogue.draw(s)
         beat_lab = f"BEAT {min(self.beat + 1, BEATS)}/{BEATS}" if self.beat < BEATS else "PAYOFF"
         self.bar.draw(s, self.player, beat_lab, "", self.director.status, None, "")
+        if self.debug_open:
+            self.draw_debug(s)
+
+    def draw_debug(self, s):
+        """F3 overlay: what the last director turn actually returned."""
+        snap = self.director.debug_snapshot()
+        model = str(snap.get("model") or "?")
+        if len(model) > 28:
+            model = model[:27] + "…"
+        ms = snap.get("latency_ms")
+        ms_s = f"{int(ms)}ms" if isinstance(ms, (int, float)) else "?"
+        tools = [t for t in (snap.get("tools") or []) if t]
+        err = " ".join(str(snap.get("error") or "-").split())
+        raw = " ".join(str(snap.get("raw") or "-").split())
+        lines = [
+            f"GM DEBUG  {model}  {ms_s}",
+            f"{snap.get('status') or self.director.status}  parse {snap.get('outcome') or '-'}",
+            "tools " + (", ".join(tools) if tools else "-"),
+            f"err {err}",
+            f"raw {raw}",
+        ]
+        wrapped = []
+        for line in lines:
+            parts = wrap(self.fonts.small, line, IW - 16) or [line]
+            limit = 3 if line.startswith("raw") else 2
+            wrapped.extend(parts[:limit])
+        wrapped = wrapped[:8]
+        h = 6 + len(wrapped) * 9
+        panel = pygame.Surface((IW - 8, h), pygame.SRCALPHA)
+        panel.fill((8, 10, 18, 230))
+        pygame.draw.rect(panel, (210, 80, 170), panel.get_rect(), 1)
+        y = 3
+        for line in wrapped:
+            panel.blit(self.fonts.text(line, (220, 215, 200)), (4, y))
+            y += 9
+        s.blit(panel, (4, 4))
 
     def draw_play(self, s):
         if self.scene:
@@ -1113,18 +1185,20 @@ class Game:
             veil.fill((8, 8, 16, 215))
             s.blit(veil, (0, 0))
             s.blit(self.fonts.text("PAUSED — THE STORY WAITS", (216, 168, 50), big=True), (66, 8))
-            y = 30
+            y = 24
             for key, desc in KEY_HELP:
                 if not desc:  # section header
                     s.blit(self.fonts.text(key, (140, 145, 165)), (24, y))
                 else:
                     s.blit(self.fonts.text(key.strip().upper().ljust(12), (216, 168, 50)), (32, y))
                     s.blit(self.fonts.text(desc, (210, 210, 200)), (110, y))
-                y += 11
+                y += 9
             saved = "quicksave present" if os.path.exists(SAVE_PATH) else "no save yet"
             s.blit(self.fonts.text(saved, (110, 120, 150)), (24, y + 2))
         if not self.console.open and pygame.key.get_pressed()[pygame.K_TAB]:
             self.draw_beats(s)
+        if self.debug_open:
+            self.draw_debug(s)
         mode = "item" if sel is not None else ("hot" if self.hover_label else "normal")
         item_name = self.player.inventory[sel].name if sel is not None else None
         draw_cursor(s, self.mouse, mode, self.fonts, item_name)

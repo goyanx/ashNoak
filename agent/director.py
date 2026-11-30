@@ -1,9 +1,11 @@
 """The Story Director: an Agent that runs the show on a timer.
 
 A worker thread ticks every `director_interval_seconds` (and on nudges
-from gameplay events, debounced). Each tick it asks the LLM for tool
-calls and pushes the validated calls into `out` for the game thread to
-execute. The render loop never waits on the model.
+from gameplay events, debounced). The first turn is scheduled as soon
+as a story opens. Each tick it asks the LLM for tool calls and pushes
+the validated calls into `out` for the game thread to execute. A reply
+that cannot be parsed is `parse_failed`, not `idle`. The render loop
+never waits on the model.
 """
 import queue
 import threading
@@ -73,7 +75,49 @@ Game-mastering rules:
   the player opt in through offer_choices first. Never mid-combat, never
   unearned; intimacy that costs or reveals something serves the promise best.
 - Kael: terse, dry. Maren: sharp, secretive. Vexuragh: ancient, contemptuous.
-- Do not repeat lines from recent events. 2-4 tool calls is the sweet spot."""
+- Do not repeat lines from recent events. 2-4 tool calls is the sweet spot.
+- Your entire reply is JSON tool calls. No preamble and no think-tags.
+  say and narrate must carry a non-empty text."""
+
+
+# How long an item-use may sit on "you try the..." before a local line
+# covers the silence. The model's own narration still plays if it arrives.
+ITEM_USE_GRACE_SECONDS = 5.0
+
+
+def item_use_fallback(item_name, target_kind):
+    """A line the engine can show when a used item gets no model answer."""
+    item = str(item_name or "thing").strip() or "thing"
+    target = str(target_kind or "it").strip() or "it"
+    return (f"You work the {item} against the {target}. "
+            "Silence answers. The moment keeps its secret.")
+
+
+class ItemGrace:
+    """One-shot timer from an item use until a fallback line is due."""
+
+    def __init__(self, seconds=ITEM_USE_GRACE_SECONDS):
+        self.seconds = float(seconds)
+        self.pending = None
+
+    def arm(self, item, target):
+        self.pending = {"left": self.seconds, "item": item, "target": target}
+
+    def cancel(self):
+        """The director answered; the fallback is no longer needed."""
+        self.pending = None
+
+    def tick(self, dt):
+        """Return the fallback line once the grace expires, else None."""
+        if not self.pending:
+            return None
+        self.pending["left"] -= dt
+        if self.pending["left"] > 0:
+            return None
+        item = self.pending["item"]
+        target = self.pending["target"]
+        self.pending = None
+        return item_use_fallback(item, target)
 
 
 class Director:
@@ -90,6 +134,7 @@ class Director:
         self._last_tick = 0.0
         self._busy = False
         self.status = "idle"
+        self.debug = {}
 
     # ------------------------------------------------------------ lifecycle
 
@@ -104,7 +149,11 @@ class Director:
                            memory_limit=int(self.cfg.get("director_memory_limit", 48)))
         self._stop.clear()
         self._nudge.clear()
-        self._last_tick = time.monotonic()  # opening lines cover the first minute
+        # Opening lines cover a fraction of a second, not a full interval.
+        # Back-date the last tick so the worker's first wait is short and
+        # the 5s rate limit does not swallow the opening turn.
+        self._last_tick = time.monotonic() - self.interval
+        self.status = "summoned"
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
 
@@ -171,6 +220,12 @@ class Director:
             except queue.Empty:
                 return calls
 
+    def debug_snapshot(self):
+        """Game thread: last turn, for the F3 overlay. Status is live."""
+        snap = dict(self.debug)
+        snap["status"] = self.status
+        return snap
+
     # ------------------------------------------------------------ worker
 
     def _run(self):
@@ -203,11 +258,40 @@ class Director:
                     self.agent.memory.add(f'{who} said: "{c["args"].get("text", "")}"')
                 else:
                     self.agent.memory.add(f"director did {c['tool']} {c['args']}")
-            self.status = f"acted ({len(calls)} calls)" if calls else "idle"
+            outcome = getattr(self.agent, "last_outcome", "idle")
+            if calls:
+                self.status = f"acted ({len(calls)} calls)"
+            elif outcome == "error":
+                self.status = "error"
+                print("[director] tick failed:", self._diag_error() or "no reply")
+            elif outcome == "parse_failed":
+                self.status = "parse_failed"
+                print("[director] reply was not usable tool calls")
+            else:
+                self.status = "idle"
+            self._publish_debug()
         except Exception as e:  # never let the director kill the game
             print("[director] tick failed:", e)
             TRACE.log("director_error", error=str(e))
             self.status = "error"
+            self._publish_debug(error=str(e))
         finally:
             self._last_tick = time.monotonic()
             self._busy = False
+
+    def _diag_error(self):
+        diag = getattr(self.agent, "last_diag", None) or {}
+        return diag.get("error") or getattr(self.client, "last_error", None)
+
+    def _publish_debug(self, error=None):
+        agent = self.agent
+        diag = getattr(agent, "last_diag", None) or {}
+        calls = list(getattr(agent, "last_calls", None) or [])
+        self.debug = {
+            "model": diag.get("model") or getattr(self.client, "preferred", "") or "",
+            "raw": getattr(agent, "last_raw", "") or "",
+            "outcome": getattr(agent, "last_outcome", "") or "",
+            "tools": [c.get("tool") for c in calls if isinstance(c, dict)],
+            "latency_ms": diag.get("latency_ms"),
+            "error": error if error is not None else (diag.get("error") or ""),
+        }

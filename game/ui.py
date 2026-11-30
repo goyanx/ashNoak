@@ -63,6 +63,9 @@ class DialogueBox:
         self.hold_t = 0.0
 
     def push(self, speaker, text):
+        text = str(text or "").strip()
+        if not text:
+            return
         lines = wrap(self.fonts.small, text, IW - 26)
         for i in range(0, len(lines), self.MAX_LINES):
             page = " ".join(lines[i:i + self.MAX_LINES])
@@ -297,14 +300,41 @@ class BottomBar:
             if i < len(player.inventory):
                 ch = player.inventory[i].name[:1].upper()
                 surf.blit(self.fonts.text(ch, (230, 220, 190)), (r.x + 4, r.y + 2))
-        # director lamp
-        col = {"thinking": (250, 210, 60), "summoned": (250, 160, 40),
-               "error": (200, 70, 60)}.get(director_status, (90, 160, 90))
+        # director lamp: green idle, yellow thinking, orange waiting,
+        # magenta when the reply could not be parsed, red on error.
+        col = _director_color(director_status)
         pygame.draw.rect(surf, col, (IW - 8, bar.y + 4, 4, 4))
+        label = _director_label(director_status)
+        if label:
+            surf.blit(self.fonts.text(label, col), (4, bar.y - 10))
         # hover label (what the cursor is over / selected item hint)
         if hover_label:
             lab = self.fonts.text(hover_label[:44], (235, 225, 200))
             surf.blit(lab, (IW - lab.get_width() - 14, bar.y + 13))
+
+
+def _director_color(status):
+    if status == "thinking":
+        return (250, 210, 60)
+    if status == "summoned":
+        return (250, 160, 40)
+    if status == "parse_failed":
+        return (210, 80, 170)
+    if status == "error":
+        return (200, 70, 60)
+    return (90, 160, 90)
+
+
+def _director_label(status):
+    """Pending / failure chip drawn above the bar. Empty when the turn was fine."""
+    if status in ("thinking", "summoned"):
+        dots = "." * (1 + (pygame.time.get_ticks() // 350) % 3)
+        return "GM" + dots
+    if status == "parse_failed":
+        return "GM ??  F3"
+    if status == "error":
+        return "GM !  F3"
+    return ""
 
 
 def draw_cursor(surf, pos, mode, fonts, item_name=None):

@@ -5,10 +5,11 @@
 A 90s-style **pixel point-and-click adventure** where a **local LLM is the
 game master**. Darkside Detective looks, Quest for Glory play (adventure +
 stats + fights), Gabriel Knight mood. Stories are generated in the background
-on Brandon Sanderson's promise → progress → payoff structure; every minute
-(configurable) — and immediately after anything important you do — the
-Director agent answers with dialogue, choices, items, skill checks and
-trouble. Dialogue is voiced with offline TTS. Adults only. See [PRD.md](PRD.md).
+on Brandon Sanderson's promise → progress → payoff structure. The
+Director answers just after a story opens, about once a minute after
+that (configurable), and immediately after anything important you do —
+with dialogue, choices, items, skill checks and trouble. Dialogue is
+voiced with offline TTS. Adults only. See [PRD.md](PRD.md).
 
 ## Requirements
 
@@ -18,9 +19,13 @@ trouble. Dialogue is voiced with offline TTS. Adults only. See [PRD.md](PRD.md).
 
 ```
 pip install -r requirements.txt
-ollama pull defyma85/gemma-4-E4B-it-ultra-uncensored-heretic-Q4_K_M_gguf
+ollama pull qwen2.5:7b-instruct
 python main.py
 ```
+
+Point `ollama.model` in [`config.json`](config.json) at the model you pulled
+(or press `L` on the title screen). A non-thinking instruct model is the
+one to use; see below.
 
 Pixel art is generated on first launch (`assets/generate_assets.py`).
 
@@ -35,9 +40,27 @@ Pixel art is generated on first launch (`assets/generate_assets.py`).
 > | A *different* chat model installed | Automatic fallback to it (`fallback_to_any_model` in `config.json`); quality varies by model |
 > | Ollama down / no model | Three hand-written "Scribe's Reserve" stories, no live direction — the game still plays end to end |
 >
-> **You do not need the default `defyma85/gemma...` model.** Point `ollama.model`
-> in [`config.json`](config.json) at any chat model you already have (e.g.
-> `llama3.1`, `qwen2.5`, `mistral`) and it will use it.
+> **You do not need any one specific model.** Point `ollama.model` in
+> [`config.json`](config.json) at any chat model you already have, or pick one
+> with `L` on the title screen. The game never hardcodes a model.
+>
+> **Prefer a non-thinking instruct model.** The shipped config may name a
+> thinking model such as `huihui_ai/qwen3-abliterated:14b`. Those models spend
+> the reply budget on a hidden chain of thought and used to come back empty,
+> so the director's events never appeared and the lamp stayed green. The
+> client now sends `think: false`, asks Ollama for JSON tool calls, strips
+> leftover `<think>` blocks, and retries a bad parse once. Thinking models
+> can direct the game, but they are slower and still the less reliable choice.
+>
+> Recommended (pull any one and set `ollama.model` to that name):
+>
+> | Model | Why |
+> |---|---|
+> | `qwen2.5:7b-instruct` | small, fast, follows JSON tool calls |
+> | `qwen2.5:14b-instruct` | same family, stronger prose |
+> | `llama3.1:8b` | reliable instruct JSON |
+> | `mistral:7b` | reliable instruct JSON |
+> | `gemma2:9b` | reliable instruct JSON |
 >
 > **This is an 18+ game.** The shipped `content_directive` in `config.json`
 > instructs the model toward gritty, violent, sexually mature dark fantasy. The
@@ -62,6 +85,7 @@ Pixel art is generated on first launch (`assets/generate_assets.py`).
 | E | skip dialogue page (long text flows across pages — `»` means more) |
 | Tab (hold) | show the story beats achieved so far |
 | ` / ~ | drop-down console — talk to the director LLM out of character |
+| F3 | director debug overlay — model, raw reply, parse, tools, latency, error |
 | F5 | force a director tick now |
 | F6 / F7 | quicksave / load (C on the title screen continues a save) |
 | M | mute/unmute TTS |
@@ -121,9 +145,18 @@ square frames laid side by side (frame width = sheet height), any frame
 count, played on a loop under the firelight veil. The shipped art stays at
 an embrace; what you put in the override file is up to you.
 
-The lamp in the bottom-right corner is the Director: green idle, yellow while
-the model is thinking, orange when a tick has been summoned (F5 or an urgent
-event), red on error. Blood stays where it was spilled.
+The lamp in the bottom-right corner is the Director: green when idle or after
+a turn that parsed, yellow while the model is thinking, orange when a turn is
+waiting (the story just opened, F5, or an urgent deed), magenta when the reply
+could not be parsed, red when the request failed. While a turn is outstanding
+a `GM...` mark sits above the bar; `GM ??` and `GM !` stay up after a bad turn
+and mean "press F3". F3 opens an overlay with the model name, the raw reply,
+the parse outcome, the tools dispatched, the latency and the last error.
+
+Using an item asks the director what happens. If that reply has not arrived
+after about five seconds, a fallback line plays so the attempt does not die
+on "you try the...". The model's own narration still queues if it shows up
+later. Blood stays where it was spilled.
 
 ## Configuration — `config.json`
 
@@ -137,6 +170,38 @@ event), red on error. Blood stays where it was spilled.
 | `content_directive` | narrative tone instructions sent with every LLM call — edit to taste; the shipped default is gritty adult dark-fantasy |
 | `tts_enabled` / `tts_rate_base` | voice output |
 | `scale` | window = 320×180 × scale |
+
+## Tests
+
+Parser and director tests mock the LLM. They never call Ollama. They cover
+thinking-model output (`<think>` blocks and the separate thinking channel),
+`tool_calls` / `actions` / `function` wrappers, flat arguments, empty
+`say` / `narrate` lines, empty replies, and the one low-temperature retry.
+
+```
+pip install -r requirements.txt
+pytest
+```
+
+The game modules import without opening a window:
+
+```
+SDL_VIDEODRIVER=dummy python -c "import game.engine, agent.director, agent.framework"
+```
+
+## Trying a story with Ollama
+
+1. Start the server: `ollama serve`
+2. Pull a non-thinking model, for example `ollama pull qwen2.5:7b-instruct`
+3. Set `ollama.model` in `config.json` to that name, or press `L` on the title screen and choose it
+4. `python main.py`
+5. Start a story. Within about a second the corner lamp turns orange, then yellow while the model thinks. A line, a choice or some other event should follow. Green means the last turn parsed.
+6. Press F3. The overlay shows the model, the raw reply, `ok` / `idle` / `parse_failed` / `error`, the tools dispatched, latency and the last error.
+7. A magenta lamp and `GM ??` mean the reply was not usable tool calls. The director already retried once at a low temperature. F3 shows what came back.
+8. A red lamp means Ollama did not answer (down, timeout, no model).
+9. Arm an inventory item and use it on a prop. If the model is silent for about five seconds, a narrator fallback line plays.
+
+Session traces in `logs/session_*.jsonl` still record every exchange. `trace_log` in `config.json` turns that off.
 
 ## Content note
 
