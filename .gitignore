@@ -5,6 +5,9 @@ __pycache__/
 .venv/
 venv/
 
+# Secrets. OPENROUTER_API_KEY belongs here, never in config.json.
+.env
+
 # Game runtime
 saves/
 logs/

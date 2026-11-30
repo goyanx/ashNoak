@@ -245,6 +245,19 @@ class Director:
     def _tick(self):
         if not (self.agent and self.snapshot_provider):
             return
+        startup = getattr(self.client, "startup_error", None)
+        blocked = startup() if callable(startup) else None
+        if blocked:
+            # Missing key or other config error: red lamp, no fake "thinking".
+            self.status = "error"
+            self._last_tick = time.monotonic()
+            self.agent.last_outcome = "error"
+            self.agent.last_calls = []
+            self._publish_debug(error=blocked)
+            if getattr(self, "_startup_logged", None) != blocked:
+                print("[director]", blocked)
+                self._startup_logged = blocked
+            return
         self._busy = True
         self.status = "thinking"
         self._last_tick = time.monotonic()
@@ -285,11 +298,12 @@ class Director:
 
     def _publish_debug(self, error=None):
         agent = self.agent
-        diag = getattr(agent, "last_diag", None) or {}
+        diag = getattr(agent, "last_diag", None) or getattr(self.client, "last_diag", None) or {}
         calls = list(getattr(agent, "last_calls", None) or [])
         self.debug = {
+            "provider": diag.get("provider") or getattr(self.client, "provider", "") or "",
             "model": diag.get("model") or getattr(self.client, "preferred", "") or "",
-            "raw": getattr(agent, "last_raw", "") or "",
+            "raw": getattr(agent, "last_raw", "") or diag.get("raw") or "",
             "outcome": getattr(agent, "last_outcome", "") or "",
             "tools": [c.get("tool") for c in calls if isinstance(c, dict)],
             "latency_ms": diag.get("latency_ms"),

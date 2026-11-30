@@ -365,10 +365,14 @@ class ModelSelect:
         self.models = []
         self.active = None
         self.message = ""
+        self.subtitle = "the local LLM that directs your story"
+        self.warn = False
 
-    def load(self, models, active):
+    def load(self, models, active, subtitle=None, warn=False):
         self.models = list(models)
         self.active = active
+        self.subtitle = subtitle or "the local LLM that directs your story"
+        self.warn = bool(warn)
         self.message = "" if models else "No models found — is Ollama running? R to retry."
         self.index = max(0, self.models.index(active)) if active in self.models else 0
 
@@ -405,7 +409,9 @@ class ModelSelect:
     def draw(self, surf):
         surf.fill((16, 14, 30))
         surf.blit(self.fonts.text("CHOOSE THE GAME MASTER", (216, 168, 50), big=True), (56, 8))
-        surf.blit(self.fonts.text("the local LLM that directs your story", (140, 145, 165)), (74, 26))
+        sub_col = (200, 120, 80) if self.warn else (140, 145, 165)
+        sub_x = 8 if self.warn else 74
+        surf.blit(self.fonts.text(self.subtitle, sub_col), (sub_x, 26))
         if self.message:
             surf.blit(self.fonts.text(self.message, (200, 120, 80)), (12, self.Y0))
         for i, r in self.row_rects():

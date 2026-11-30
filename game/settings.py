@@ -2,15 +2,24 @@
 import json
 import os
 
+from agent.dotenv import load_dotenv
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ASSETS = os.path.join(ROOT, "assets")
 
 DEFAULTS = {
+    "llm": {
+        "provider": "ollama",
+    },
     "ollama": {
         "host": "http://127.0.0.1:11434",
         "model": "defyma85/gemma-4-E4B-it-ultra-uncensored-heretic-Q4_K_M_gguf",
         "fallback_to_any_model": True,
         "request_timeout_seconds": 120,
+    },
+    "openrouter": {
+        "base_url": "https://openrouter.ai/api/v1",
+        "model": "openai/gpt-4o-mini",
     },
     "director_interval_seconds": 60,
     "story_count": 3,
@@ -25,6 +34,7 @@ DEFAULTS = {
 
 
 def load_config():
+    load_dotenv()
     cfg = json.loads(json.dumps(DEFAULTS))  # deep copy
     path = os.path.join(ROOT, "config.json")
     try:

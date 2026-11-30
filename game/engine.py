@@ -13,7 +13,7 @@ import sys
 import pygame
 
 from agent.director import Director, ItemGrace
-from agent.ollama_client import OllamaClient
+from agent.llm import make_client
 from agent.storyforge import StoryForge
 from agent.trace import TRACE
 from agent.tts import Speaker
@@ -94,7 +94,7 @@ class Game:
         }
 
         self.speaker = Speaker(CONFIG)
-        self.client = OllamaClient(CONFIG)
+        self.client = make_client(CONFIG)
         self.forge = StoryForge(self.client, CONFIG)
         self.forge.start()
         self.director = Director(self.client, CONFIG)
@@ -279,9 +279,13 @@ class Game:
     # ================================================================ model picker
 
     def open_models(self):
-        """Fetch the installed chat models and show the picker (blocks briefly
-        on the Ollama query — a deliberate menu action)."""
-        self.models.load(self.client.chat_models(), self.client.resolve_model())
+        """Show the model picker. Ollama queries installed models (a deliberate
+        menu pause). OpenRouter uses a short built-in list and does not send
+        the API key anywhere but the later chat call."""
+        hint = getattr(self.client, "picker_hint", None)
+        subtitle, warn = hint() if callable(hint) else (None, False)
+        self.models.load(self.client.chat_models(), self.client.resolve_model(),
+                         subtitle=subtitle, warn=warn)
         self.state = "models"
 
     def choose_model(self, name):
@@ -299,11 +303,12 @@ class Game:
         try:
             with open(path, encoding="utf-8") as f:
                 data = json.load(f)
-            data.setdefault("ollama", {})["model"] = name
+            section = getattr(self.client, "config_section", None) or "ollama"
+            data.setdefault(section, {})["model"] = name
             with open(path, "w", encoding="utf-8") as f:
                 json.dump(data, f, indent=2)
                 f.write("\n")
-            CONFIG.setdefault("ollama", {})["model"] = name
+            CONFIG.setdefault(section, {})["model"] = name
         except (OSError, ValueError) as e:
             print("[config] could not persist model:", e)
 
@@ -1063,9 +1068,14 @@ class Game:
         s.blit(pygame.transform.scale_by(spr["knight"]["idle0"], 2), (86, 86 + bobby))
         s.blit(pygame.transform.scale_by(spr["princess"]["idle0"], 2), (146, 86 - bobby))
         s.blit(pygame.transform.scale_by(spr["dragon"]["idle"], 2), (190, 74 + bobby))
-        model = self.client.resolve_model()
-        status = f"LLM: {model.split(':')[0][:34]}" if model else "LLM offline — scribe's reserve stories"
-        s.blit(self.fonts.text(status, (110, 160, 110) if model else (200, 120, 80)), (8, IH - 22))
+        status_of = getattr(self.client, "menu_status", None)
+        if callable(status_of):
+            status, online = status_of()
+        else:
+            model = self.client.resolve_model()
+            online = bool(model)
+            status = f"LLM: {model.split(':')[0][:34]}" if model else "LLM offline — scribe's reserve stories"
+        s.blit(self.fonts.text(status, (110, 160, 110) if online else (200, 120, 80)), (8, IH - 22))
         hint = self.fonts.text("L — change model", (150, 150, 175))
         s.blit(hint, (IW - hint.get_width() - 6, IH - 22))
         if int(t * 2) % 2:
@@ -1104,15 +1114,17 @@ class Game:
         """F3 overlay: what the last director turn actually returned."""
         snap = self.director.debug_snapshot()
         model = str(snap.get("model") or "?")
-        if len(model) > 28:
-            model = model[:27] + "…"
+        provider = str(snap.get("provider") or "").strip()
+        who = f"{provider} {model}".strip() if provider else model
+        if len(who) > 36:
+            who = who[:35] + "…"
         ms = snap.get("latency_ms")
         ms_s = f"{int(ms)}ms" if isinstance(ms, (int, float)) else "?"
         tools = [t for t in (snap.get("tools") or []) if t]
         err = " ".join(str(snap.get("error") or "-").split())
         raw = " ".join(str(snap.get("raw") or "-").split())
         lines = [
-            f"GM DEBUG  {model}  {ms_s}",
+            f"GM DEBUG  {who}  {ms_s}",
             f"{snap.get('status') or self.director.status}  parse {snap.get('outcome') or '-'}",
             "tools " + (", ".join(tools) if tools else "-"),
             f"err {err}",

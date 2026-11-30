@@ -14,8 +14,8 @@ voiced with offline TTS. Adults only. See [PRD.md](PRD.md).
 ## Requirements
 
 - Python 3.12+ (tested on 3.14), Windows
-- [Ollama](https://ollama.com) running locally (optional — the game falls back
-  to built-in stories without it)
+- [Ollama](https://ollama.com) running locally, **or** an OpenRouter API key
+  (optional — the game falls back to built-in stories without either)
 
 ```
 pip install -r requirements.txt
@@ -150,7 +150,7 @@ a turn that parsed, yellow while the model is thinking, orange when a turn is
 waiting (the story just opened, F5, or an urgent deed), magenta when the reply
 could not be parsed, red when the request failed. While a turn is outstanding
 a `GM...` mark sits above the bar; `GM ??` and `GM !` stay up after a bad turn
-and mean "press F3". F3 opens an overlay with the model name, the raw reply,
+and mean "press F3". F3 opens an overlay with the provider, the model name, the raw reply,
 the parse outcome, the tools dispatched, the latency and the last error.
 
 Using an item asks the director what happens. If that reply has not arrived
@@ -162,7 +162,10 @@ later. Blood stays where it was spilled.
 
 | Key | Meaning |
 |---|---|
-| `ollama.model` | preferred model; falls back to any installed chat model |
+| `llm.provider` | `ollama` (default) or `openrouter` |
+| `ollama.model` | preferred local model; falls back to any installed chat model |
+| `openrouter.model` | OpenRouter model id (default `openai/gpt-4o-mini`, cheap and reliable at structured JSON) |
+| `openrouter.base_url` | API root (default `https://openrouter.ai/api/v1`) |
 | `director_interval_seconds` | director tick cadence (default 60) |
 | `director_memory_limit` | events the director remembers between ticks (default 48) |
 | `trace_log` | write `logs/session_*.jsonl` session traces (default true) |
@@ -196,12 +199,27 @@ SDL_VIDEODRIVER=dummy python -c "import game.engine, agent.director, agent.frame
 3. Set `ollama.model` in `config.json` to that name, or press `L` on the title screen and choose it
 4. `python main.py`
 5. Start a story. Within about a second the corner lamp turns orange, then yellow while the model thinks. A line, a choice or some other event should follow. Green means the last turn parsed.
-6. Press F3. The overlay shows the model, the raw reply, `ok` / `idle` / `parse_failed` / `error`, the tools dispatched, latency and the last error.
+6. Press F3. The overlay shows the provider, the model, the raw reply, `ok` / `idle` / `parse_failed` / `error`, the tools dispatched, latency and the last error.
 7. A magenta lamp and `GM ??` mean the reply was not usable tool calls. The director already retried once at a low temperature. F3 shows what came back.
 8. A red lamp means Ollama did not answer (down, timeout, no model).
 9. Arm an inventory item and use it on a prop. If the model is silent for about five seconds, a narrator fallback line plays.
 
 Session traces in `logs/session_*.jsonl` still record every exchange. `trace_log` in `config.json` turns that off.
+
+## Trying a story with OpenRouter
+
+OpenRouter is the other provider. The director, the story forge, and the
+console all use it through the same client. The API key is never written
+to `config.json` or the repo.
+
+1. Create a key at [openrouter.ai/keys](https://openrouter.ai/keys).
+2. Put the key in the environment. Export it in the shell (`export OPENROUTER_API_KEY=sk-or-...`), or copy [`.env.example`](.env.example) to `.env` and set the same name there. `.env` is gitignored, loaded at startup, and does not override a variable you already exported.
+3. In `config.json` set `"llm": {"provider": "openrouter"}`. `openrouter.model` defaults to `openai/gpt-4o-mini` (inexpensive, and it honors structured JSON). Change `openrouter.model` or press `L` on the title screen to pick another. The picker lists a few cheap JSON-capable models plus whatever you configured. It does not upload the key.
+4. `python main.py`
+5. The title bar should read `OpenRouter: openai/gpt-4o-mini`. If the key is missing it reads `OpenRouter: no API key` in red, the in-game lamp goes red, and F3 shows `OPENROUTER_API_KEY is not set`. Stories still play from the scribe's reserve.
+6. Press F3 during play. The overlay starts with `openrouter` and the model id.
+
+To go back to a local model, set `llm.provider` to `ollama` and restart.
 
 ## Content note
 

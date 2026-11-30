@@ -7,30 +7,27 @@ inside. Every chat sends `think: false`. Director turns also send a
 JSON schema as `format`; if this server rejects schemas, that call is
 retried once as `format: "json"` and later calls skip the schema.
 """
-import threading
 import time
 
 import requests
 
 from .framework import visible_reply
+from .llm import LLMClient, error_detail, format_rejected
 from .trace import TRACE
 
-_SCHEMA_HINTS = ("format", "schema", "grammar", "json", "unsupported")
 
+class OllamaClient(LLMClient):
+    provider = "ollama"
+    config_section = "ollama"
 
-class OllamaClient:
     def __init__(self, cfg):
+        super().__init__()
         o = cfg["ollama"]
         self.host = o["host"].rstrip("/")
         self.preferred = o["model"]
         self.fallback_any = o.get("fallback_to_any_model", True)
         self.timeout = o.get("request_timeout_seconds", 120)
-        self._model = None
-        self._lock = threading.Lock()
-        self._local = threading.local()
         self._schema_supported = True
-        self.last_error = None
-        self.last_diag = {}
 
     # ------------------------------------------------------------ discovery
 
@@ -76,6 +73,12 @@ class OllamaClient:
 
     def available(self):
         return self.resolve_model() is not None
+
+    def menu_status(self):
+        model = self.resolve_model()
+        if model:
+            return f"LLM: {model.split(':')[0][:34]}", True
+        return "LLM offline — scribe's reserve stories", False
 
     # ------------------------------------------------------------ inference
 
@@ -130,7 +133,7 @@ class OllamaClient:
             return text
         except Exception as e:
             ms = int((time.monotonic() - t0) * 1000)
-            detail = _error_detail(e)
+            detail = error_detail(e)
             self.last_error = f"chat failed: {detail}"
             self._store_diag(self._empty_diag(model, self.last_error, ms))
             print("[ollama]", self.last_error)
@@ -140,7 +143,7 @@ class OllamaClient:
     def _post_chat(self, payload, timeout):
         r = requests.post(self.host + "/api/chat", json=payload, timeout=timeout)
         if r.status_code == 400 and isinstance(payload.get("format"), dict):
-            if _format_rejected(r):
+            if format_rejected(r):
                 self._schema_supported = False
                 print("[ollama] server rejected JSON schema; falling back to format=json")
             fallback = dict(payload)
@@ -148,39 +151,3 @@ class OllamaClient:
             r = requests.post(self.host + "/api/chat", json=fallback, timeout=timeout)
         r.raise_for_status()
         return r.json()
-
-    def _store_diag(self, diag):
-        self.last_diag = diag
-        self._local.diag = diag
-
-    def _empty_diag(self, model, error, ms):
-        return {
-            "model": model or "",
-            "raw": "",
-            "thinking": "",
-            "text": "",
-            "latency_ms": ms,
-            "error": error,
-        }
-
-
-def _format_rejected(response):
-    try:
-        text = (response.text or "").lower()
-    except Exception:
-        return False
-    return any(hint in text for hint in _SCHEMA_HINTS)
-
-
-def _error_detail(exc):
-    detail = str(exc)
-    resp = getattr(exc, "response", None)
-    if resp is None:
-        return detail
-    try:
-        snippet = (resp.text or "").strip().replace("\n", " ")[:200]
-    except Exception:
-        snippet = ""
-    if snippet and snippet not in detail:
-        return f"{detail}: {snippet}"
-    return detail

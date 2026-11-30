@@ -1,9 +1,16 @@
 {
+  "llm": {
+    "provider": "ollama"
+  },
   "ollama": {
     "host": "http://127.0.0.1:11434",
     "model": "huihui_ai/qwen3-abliterated:14b",
     "fallback_to_any_model": true,
     "request_timeout_seconds": 120
+  },
+  "openrouter": {
+    "base_url": "https://openrouter.ai/api/v1",
+    "model": "openai/gpt-4o-mini"
   },
   "director_interval_seconds": 60,
   "director_memory_limit": 48,
