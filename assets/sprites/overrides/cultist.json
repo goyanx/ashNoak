@@ -1,0 +1,69 @@
+{
+  "name": "cultist",
+  "frame_w": 32,
+  "frame_h": 48,
+  "pivot": [
+    16,
+    47
+  ],
+  "directions": [
+    "side",
+    "front",
+    "back"
+  ],
+  "flip_side": true,
+  "columns": 8,
+  "animations": {
+    "idle": {
+      "frames": 6,
+      "fps": 6,
+      "loop": true,
+      "rows": {
+        "side": 0,
+        "front": 1,
+        "back": 2
+      }
+    },
+    "walk": {
+      "frames": 8,
+      "fps": 12,
+      "loop": true,
+      "rows": {
+        "side": 3,
+        "front": 4,
+        "back": 5
+      },
+      "stride": 40
+    },
+    "talk": {
+      "frames": 4,
+      "fps": 8,
+      "loop": true,
+      "rows": {
+        "side": 6,
+        "front": 7,
+        "back": 8
+      }
+    },
+    "attack": {
+      "frames": 4,
+      "fps": 12,
+      "loop": false,
+      "rows": {
+        "side": 9,
+        "front": 10,
+        "back": 11
+      }
+    },
+    "hurt": {
+      "frames": 3,
+      "fps": 10,
+      "loop": false,
+      "rows": {
+        "side": 12,
+        "front": 13,
+        "back": 14
+      }
+    }
+  }
+}
