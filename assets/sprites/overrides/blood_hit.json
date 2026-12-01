@@ -1,0 +1,32 @@
+{
+  "name": "blood_hit",
+  "frame_w": 32,
+  "frame_h": 32,
+  "pivot": [
+    14,
+    18
+  ],
+  "directions": [
+    "side"
+  ],
+  "flip_side": true,
+  "columns": 6,
+  "animations": {
+    "slash": {
+      "frames": 6,
+      "fps": 16,
+      "loop": false,
+      "rows": {
+        "side": 0
+      }
+    },
+    "stab": {
+      "frames": 6,
+      "fps": 16,
+      "loop": false,
+      "rows": {
+        "side": 1
+      }
+    }
+  }
+}

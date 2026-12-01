@@ -36,8 +36,10 @@ DIRECTOR_TOOLS = [
          {"kind": "raider|wolf|cultist", "count": "1-4"}),
     Tool("move_actor", "Bring a cast member into the current room, or send them away.",
          {"who": "princess|dragon", "place": "here|away"}),
-    Tool("intimate_scene", "Stage lovemaking between Kael and a partner: the room dims, "
-         "an embrace plays out in pixels, and your `text` narration carries the moment.",
+    Tool("kiss", "A short kiss between Kael and a partner. The moment ends without a fade to black.",
+         {"partner": "princess, or a named NPC", "text": "the narration, under 500 chars"}),
+    Tool("intimate_scene", "Stage a private scene between Kael and a partner: a kiss, then the room "
+         "fades to black. Your `text` narration carries the moment.",
          {"partner": "princess, or a named NPC", "text": "the narration, under 500 chars"}),
     Tool("harm", "Wound someone (story consequence).", {"target": "knight|princess", "amount": "1-4"}),
     Tool("heal", "Restore hit points.", {"target": "knight|princess", "amount": "1-5"}),
@@ -70,10 +72,11 @@ Game-mastering rules:
 - On the final beat, stage the payoff in the lair per the dragon's role and
   pay the promise.
 - Desire is part of adult stories. When the story has EARNED it — trust built,
-  a beat of stillness, both willing — you may call intimate_scene; its
-  narration register is your judgment per the content directive. Usually let
-  the player opt in through offer_choices first. Never mid-combat, never
-  unearned; intimacy that costs or reveals something serves the promise best.
+  a beat of stillness, both willing — you may call kiss() for a short beat or
+  intimate_scene() for the kiss that fades to black. Narration register is
+  your judgment per the content directive. Usually let the player opt in
+  through offer_choices first. Never mid-combat, never unearned; intimacy
+  that costs or reveals something serves the promise best.
 - Kael: terse, dry. Maren: sharp, secretive. Vexuragh: ancient, contemptuous.
 - Do not repeat lines from recent events. 2-4 tool calls is the sweet spot.
 - Your entire reply is JSON tool calls. No preamble and no think-tags.

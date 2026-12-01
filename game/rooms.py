@@ -4,12 +4,12 @@ Six connected rooms per theme; story beats unlock them left to right and
 the last room is the payoff lair. Prop meaning is supplied live by the
 Director — these canned lines are just the instant click feedback.
 """
-import os
 import random
 
 import pygame
 
-from .settings import ASSETS, IH, IW
+from .assets import room_background_path
+from .settings import IH, IW
 
 FLOOR_TOP = 122
 # Feet stay above the bottom bar (26px) so a 48px-tall body remains visible.
@@ -62,6 +62,34 @@ NPC_EXAMINE = {
     "dragon": "Vexuragh. Even still, it looks like the end of a story.",
 }
 
+# Tall set dressing stands against the back wall. The rest sits in the floor band.
+TALL_PROPS = ("bookshelf", "door", "statue", "well")
+
+
+def layout_props(kinds, images, rng, x0=40, x1=280, gap=8, limit=4):
+    """Place props left to right by their real width, with at least `gap` px between them.
+
+    Returns (kind, center_x, feet_y). A prop that would pass x1 is skipped so a
+    later, narrower one can still fit.
+    """
+    left = x0
+    placed = []
+    for kind in kinds:
+        img = images[kind]
+        w = img.get_width()
+        if left + w > x1:
+            continue
+        center = left + w // 2
+        if kind in TALL_PROPS:
+            feet = rng.randrange(124, 133)
+        else:
+            feet = rng.randrange(128, 153)
+        placed.append((kind, center, feet))
+        left += w + gap
+        if len(placed) >= limit:
+            break
+    return placed
+
 
 class Hotspot:
     def __init__(self, kind, image, x, feet_y):
@@ -89,17 +117,13 @@ class Room:
         self.index = index
         self.style = ARCHETYPES[index]
         self.name = ROOM_NAMES[theme][index]
-        self.bg = pygame.image.load(os.path.join(
-            ASSETS, "backgrounds", "rooms", f"{theme}_{index}.png")).convert()
+        self.bg = pygame.image.load(room_background_path(theme, index)).convert()
         self.blood = pygame.Surface((IW, IH), pygame.SRCALPHA)  # persistent gore
         self.hotspots = []
         pool = list(PROP_POOL[self.style])
         rng.shuffle(pool)
-        xs = rng.sample(range(50, IW - 50, 30), min(4, len(pool)))
-        for kind, x in zip(pool, sorted(xs)):
-            img = art["sprites"]["props"][kind]
-            feet = rng.randrange(FLOOR_TOP + 8, FLOOR_BOT + 1)
-            self.hotspots.append(Hotspot(kind, img, x, feet))
+        for kind, x, feet in layout_props(pool, art["sprites"]["props"], rng):
+            self.hotspots.append(Hotspot(kind, art["sprites"]["props"][kind], x, feet))
 
     def hotspot_at(self, pos):
         for h in self.hotspots:

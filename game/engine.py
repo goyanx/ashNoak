@@ -22,6 +22,7 @@ from . import assets as assets_mod
 from .actors import Actor, Foe, Item, Player
 from .rooms import FLOOR_TOP, NPC_EXAMINE, Stage
 from .settings import CONFIG, FPS, IH, IW, ROOT, SCALE
+from .spritekit import anim_duration, frame_index, impact_time
 from .ui import (BAR_H, BottomBar, ChoicePanel, Console, DialogueBox, Fonts,
                  ModelSelect, StorySelect, draw_cursor, wrap)
 
@@ -110,6 +111,9 @@ class Game:
         self.forge.start()
         self.director = Director(self.client, CONFIG)
         self.item_grace = ItemGrace()
+        self.strikes = []
+        self.blood_hits = []
+        self._swing = 0
         self.debug_open = False
         self._seen_director_status = None
         self.select = StorySelect(self.fonts)
@@ -331,6 +335,7 @@ class Game:
         spr = self.art["sprites"]
         self.stage = Stage(story["theme"], self.art, seed=hash(story["title"]) & 0xFFFF)
         self.player = Player(spr["knight"], 60, FLOOR_TOP + 28)
+        self.player.combat = spr.get("knight_combat")
         self.princess = Actor(spr["princess"], 90, FLOOR_TOP + 24)
         self.princess_room = 0
         self.dragon_actor = Actor(spr["dragon"], IW - 90, FLOOR_TOP + 30)
@@ -338,7 +343,10 @@ class Game:
         self.foes = {}           # room index -> [Foe]
         self.particles = []
         self.embers = []
-        self.scene = None        # {"t", "dur", "partner"} while intimacy plays
+        self.strikes = []
+        self.blood_hits = []
+        self._swing = 0
+        self.scene = None        # intimacy: kiss, then optional bed_scene
         self.bond = 0
         self.beat = 0
         self.deaths = 0
@@ -615,6 +623,8 @@ class Game:
                 for _ in range(max(1, min(4, int(float(a.get("count", 2)))))):
                     self.spawn_foe(kind)
                 self.dialogue.push("narrator", "Steel out. You are not alone.")
+            elif tool == "kiss":
+                self.start_intimacy(a, kiss_only=True)
             elif tool == "intimate_scene":
                 self.start_intimacy(a)
             elif tool == "move_actor":
@@ -638,7 +648,7 @@ class Game:
             print("[dispatch] bad args for", tool, a, e)
             TRACE.log("dispatch_error", tool=tool, args=a, error=str(e))
 
-    def start_intimacy(self, a):
+    def start_intimacy(self, a, kiss_only=False):
         alive = [f for f in self.foes.get(self.stage.current, []) if not f.dead]
         if alive or self.scene:
             self.director.remember("intimate_scene refused: blades are out or a scene is playing.")
@@ -647,7 +657,24 @@ class Game:
         if partner.lower() in ("princess", "maren"):
             partner = "princess"
             self.princess_room = self.stage.current
-        self.scene = {"t": 0.0, "dur": 11.0, "partner": partner}
+        kiss = self.art["sprites"].get("kiss")
+        bed = self.art["sprites"].get("bed_scene")
+        if kiss is not None and hasattr(kiss, "has") and kiss.has("play"):
+            kiss_len = anim_duration(kiss.spec("play"))
+            bed_len = 0.0
+            if not kiss_only and bed is not None and bed.has("play"):
+                bed_len = anim_duration(bed.spec("play"))
+            self.scene = {
+                "t": 0.0, "dur": kiss_len + bed_len, "partner": partner,
+                "kiss_only": kiss_only or bed_len <= 0, "legacy": False,
+                "kiss_len": kiss_len, "bed_len": bed_len, "act": "kiss", "showing": "kiss",
+            }
+        else:
+            self.scene = {
+                "t": 0.0, "dur": 11.0, "partner": partner,
+                "kiss_only": True, "legacy": True,
+                "kiss_len": 11.0, "bed_len": 0.0, "act": "kiss", "showing": "embrace",
+            }
         self.choices.open = False
         self.pending = None
         self.player.stop()
@@ -663,9 +690,15 @@ class Game:
         self.princess.hp = min(self.princess.max_hp, self.princess.hp + 2)
         self.embers.clear()
         who = "Maren" if scene["partner"] == "princess" else scene["partner"]
-        self.director.remember(
-            f"Kael and {who} made love in {self.stage.room.name} (bond is now "
-            f"{self.bond}). Let the morning after carry consequences or tenderness.")
+        if scene.get("kiss_only"):
+            self.director.remember(
+                f"Kael and {who} kissed in {self.stage.room.name} (bond is now "
+                f"{self.bond}). Let what follows carry the weight of it.")
+        else:
+            self.director.remember(
+                f"Kael and {who} were alone together in {self.stage.room.name}; the "
+                f"moment faded to black (bond is now {self.bond}). Let the morning "
+                "after carry consequences or tenderness.")
         self.dialogue.push("narrator", "After, the quiet is a different kind of quiet.")
 
     def update_intimacy(self, dt):
@@ -678,6 +711,8 @@ class Game:
             e[1] -= e[2] * dt
             e[3] -= dt
         self.embers = [e for e in self.embers if e[3] > 0]
+        if not self.scene.get("legacy") and not self.scene.get("kiss_only"):
+            self.scene["act"] = "bed" if self.scene["t"] >= self.scene["kiss_len"] else "kiss"
         self.dialogue.update(dt)
         self.drain_director()
         if self.scene["t"] >= self.scene["dur"] and not self.dialogue.queue:
@@ -737,6 +772,8 @@ class Game:
             self.handle_examine(hover_target)
 
         self.player.update(dt)
+        self._resolve_strikes(dt)
+        self._advance_blood_hits(dt)
         if self.pending and not self.player.moving:
             act = self.pending
             self.pending = None
@@ -850,7 +887,8 @@ class Game:
             self.player.set_target(f.x - 14 * (1 if f.x > self.player.x else -1), f.y)
         elif kind == "hotspot":
             h = target[1]
-            self.player.set_target(h.x + 12, min(max(h.y, FLOOR_TOP + 4), IH - 12))
+            self.player.set_target(h.x + h.image.get_width() // 2 + 6,
+                                   min(max(h.y, FLOOR_TOP + 4), IH - 12))
         elif kind == "npc":
             a = self.dragon_actor if target[1] == "dragon" else self.princess
             self.player.set_target(a.x - 20 * (1 if a.x > self.player.x else -1), a.y)
@@ -916,14 +954,49 @@ class Game:
             self.try_exit(target[1])
 
     def attack(self, f):
-        self.player.begin_attack()
+        # A swing already in the air finishes before the next one starts,
+        # otherwise the impact frame never arrives.
+        if self.player.attack_t > 0.02:
+            self.pending = ("foe", f)
+            return
+        kind = None
+        combat = getattr(self.player, "combat", None)
+        if combat is not None and combat.has("slash") and combat.has("stab"):
+            kind = "stab" if self._swing % 2 else "slash"
+            self._swing += 1
+        self.player.begin_attack(kind)
         self.player.facing = 1 if f.x > self.player.x else -1
         self.player.direction = "side"
         self.sfx["slash"].play()
         dmg = 2 + (1 if random.random() < self.player.stats["vigor"] * 0.06 else 0)
-        if f.hurt(dmg):
-            self.sfx["hit"].play()
-            self.blood_burst(f.x, f.y - 10, 9)
+        delay = 0.0
+        if kind and combat is not None:
+            delay = impact_time(combat.spec(kind))
+        self.strikes.append({
+            "foe": f, "left": delay, "kind": kind or "slash",
+            "facing": self.player.facing, "dmg": dmg,
+        })
+        if not f.dead:
+            self.pending = ("foe", f)
+
+    def _resolve_strikes(self, dt):
+        keep = []
+        for hit in self.strikes:
+            hit["left"] -= dt
+            if hit["left"] > 0:
+                keep.append(hit)
+            else:
+                self._land_strike(hit)
+        self.strikes = keep
+
+    def _land_strike(self, hit):
+        f = hit["foe"]
+        if f.dead:
+            return
+        self.sfx["hit"].play()
+        self.blood_burst(f.x, f.y - 10, 9)
+        self._spawn_blood_hit(f, hit["kind"], hit["facing"])
+        if f.hurt(hit["dmg"]):
             if f.dead:
                 self.sfx["die"].play()
                 self.blood_pool(f.x, f.y, big=(f.kind == "dragon"))
@@ -933,9 +1006,44 @@ class Game:
                 self.director.remember(f"Kael KILLED {label} in {self.stage.room.name}.")
                 if f.kind == "dragon":
                     self.director.request_tick("the dragon is slain", force=True)
-        # keep swinging if they clicked a live foe
-        if not f.dead:
-            self.pending = ("foe", f)
+                if self.pending == ("foe", f):
+                    self.pending = None
+
+    def _spawn_blood_hit(self, foe, kind, facing):
+        sheet = self.art["sprites"].get("blood_hit")
+        if sheet is None or not hasattr(sheet, "has"):
+            return
+        anim = kind if sheet.has(kind) else ("slash" if sheet.has("slash") else None)
+        if not anim:
+            return
+        self.blood_hits.append({
+            "t": 0.0,
+            "dur": anim_duration(sheet.spec(anim)),
+            "kind": anim,
+            "x": foe.x,
+            "y": foe.y - 18,
+            "flip": facing < 0,
+        })
+
+    def _advance_blood_hits(self, dt):
+        for hit in self.blood_hits:
+            hit["t"] += dt
+        self.blood_hits = [h for h in self.blood_hits if h["t"] < h["dur"]]
+
+    def _draw_blood_hits(self, s):
+        sheet = self.art["sprites"].get("blood_hit")
+        if sheet is None:
+            return
+        for hit in self.blood_hits:
+            spec = sheet.spec(hit["kind"])
+            idx = frame_index(hit["t"], spec["frames"], spec["fps"],
+                              spec.get("durations"), loop=False)
+            img = sheet.frame(hit["kind"], idx, "side")
+            px, py = sheet.pivot
+            if hit["flip"] and sheet.flip_side:
+                img = pygame.transform.flip(img, True, False)
+                px = img.get_width() - px
+            s.blit(img, (int(hit["x"] - px), int(hit["y"] - py)))
 
     def try_exit(self, direction):
         ok, nxt = self.stage.can_go(direction)
@@ -1122,10 +1230,7 @@ class Game:
         glow = pygame.Surface((120, 70), pygame.SRCALPHA)
         pygame.draw.ellipse(glow, (250, 150, 60, 34), glow.get_rect())
         s.blit(glow, (cx - 60, cy - 50))
-        frames = self.art["sprites"]["embrace"]  # list; supports embrace_custom.png mods
-        img = frames[int(self.scene["t"] * 1.5) % len(frames)]
-        r = img.get_rect(midbottom=(cx, cy))
-        s.blit(img, r.topleft)
+        self._draw_intimacy_act(s)
         for e in self.embers:
             col = (250, 200, 90) if int(e[0] + e[1]) % 2 else (240, 140, 50)
             s.set_at((max(0, min(IW - 1, int(e[0]))), max(0, min(IH - 1, int(e[1])))), col)
@@ -1134,6 +1239,47 @@ class Game:
         self.bar.draw(s, self.player, beat_lab, "", self.director.status, None, "")
         if self.debug_open:
             self.draw_debug(s)
+
+    def _draw_intimacy_act(self, s):
+        """Act 1 plants the kiss on the couple's feet. Act 2 centers the bed."""
+        scene = self.scene
+        if scene.get("legacy"):
+            frames = self.art["sprites"]["embrace"]
+            img = frames[int(scene["t"] * 1.5) % len(frames)]
+            scene["showing"] = "embrace"
+            r = img.get_rect(midbottom=(int(self.player.x), int(self.player.y)))
+            s.blit(img, r.topleft)
+            return
+        act = "kiss" if scene.get("kiss_only") or scene["t"] < scene["kiss_len"] else "bed"
+        scene["act"] = act
+        scene["showing"] = act
+        if act == "kiss":
+            sheet = self.art["sprites"].get("kiss")
+            elapsed = scene["t"]
+            anchor = self._couple_feet()
+            self._blit_cutscene(s, sheet, elapsed, anchor, centered=False)
+        else:
+            sheet = self.art["sprites"].get("bed_scene")
+            elapsed = scene["t"] - scene["kiss_len"]
+            self._blit_cutscene(s, sheet, elapsed, (IW // 2, IH // 2), centered=True)
+
+    def _couple_feet(self):
+        if self.scene.get("partner") == "princess":
+            return ((self.player.x + self.princess.x) / 2,
+                    max(self.player.y, self.princess.y))
+        return (self.player.x, self.player.y)
+
+    def _blit_cutscene(self, s, sheet, elapsed, anchor, centered):
+        if sheet is None or not sheet.has("play"):
+            return
+        spec = sheet.spec("play")
+        idx = frame_index(elapsed, spec["frames"], spec["fps"], spec.get("durations"), loop=False)
+        img = sheet.frame("play", idx, "side")
+        if centered:
+            s.blit(img, ((IW - img.get_width()) // 2, (IH - img.get_height()) // 2))
+            return
+        px, py = sheet.pivot
+        s.blit(img, (int(anchor[0] - px), int(anchor[1] - py)))
 
     def draw_debug(self, s):
         """F3 overlay: what the last director turn actually returned."""
@@ -1201,6 +1347,7 @@ class Game:
         drawables.append((self.player.y, "actor", self.player))
         for _, kind, obj in sorted(drawables, key=lambda d: d[0]):
             obj.draw(s)
+        self._draw_blood_hits(s)
         # blood spray
         for p in self.particles:
             s.set_at((max(0, min(IW - 1, int(p[0]))), max(0, min(IH - 1, int(p[1])))),

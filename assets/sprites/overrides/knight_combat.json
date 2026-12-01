@@ -1,0 +1,54 @@
+{
+  "name": "knight_combat",
+  "frame_w": 64,
+  "frame_h": 48,
+  "pivot": [
+    32,
+    47
+  ],
+  "directions": [
+    "side"
+  ],
+  "flip_side": true,
+  "columns": 8,
+  "animations": {
+    "slash": {
+      "frames": 8,
+      "fps": 14,
+      "loop": false,
+      "rows": {
+        "side": 0
+      },
+      "durations": [
+        0.09,
+        0.08,
+        0.12,
+        0.04,
+        0.07,
+        0.07,
+        0.09,
+        0.09
+      ],
+      "impact_frame": 4
+    },
+    "stab": {
+      "frames": 8,
+      "fps": 14,
+      "loop": false,
+      "rows": {
+        "side": 1
+      },
+      "durations": [
+        0.08,
+        0.08,
+        0.12,
+        0.04,
+        0.07,
+        0.1,
+        0.09,
+        0.09
+      ],
+      "impact_frame": 4
+    }
+  }
+}

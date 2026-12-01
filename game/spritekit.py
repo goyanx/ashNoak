@@ -68,13 +68,19 @@ def parse_layout(data):
             stride = float(stride)
             if stride <= 0:
                 raise ValueError(f"animation {name} stride must be positive")
+        impact = spec.get("impact_frame")
+        if impact is not None:
+            impact = int(impact)
+            if impact < 0 or impact >= frames:
+                raise ValueError(f"animation {name} impact_frame is outside the clip")
         animations[name] = {
             "frames": frames,
             "fps": fps,
             "rows": norm_rows,
             "durations": durations,
             "stride": stride,
-            "loop": bool(spec.get("loop", name not in ("attack", "hurt"))),
+            "loop": bool(spec.get("loop", name not in ("attack", "hurt", "slash", "stab", "play"))),
+            "impact_frame": impact,
         }
         max_col = max(max_col, frames)
     pivot = data.get("pivot", [frame_w // 2, frame_h - 1])
@@ -134,6 +140,19 @@ def anim_duration(spec):
     if spec.get("durations"):
         return float(sum(spec["durations"]))
     return spec["frames"] / spec["fps"]
+
+
+def impact_time(spec):
+    """Seconds from the start of a clip until its impact frame begins."""
+    frame = spec.get("impact_frame")
+    if frame is None:
+        return 0.0
+    frame = int(frame)
+    durations = spec.get("durations")
+    if durations:
+        return float(sum(durations[:frame]))
+    fps = spec.get("fps") or 1
+    return frame / fps
 
 
 def facing_from_delta(dx, dy, side_bias=1.15):

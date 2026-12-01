@@ -132,18 +132,25 @@ call the director makes is echoed there live. Built-in commands:
 3. **Payoff** — the lair opens; the dragon is a boss, an ally, or a tragedy,
    per the story's `dragon_role`. The promise gets paid. Epilogue card.
 
-When the story earns it, the game master can stage an **intimate scene** —
-the room dims to firelight, an embrace plays out in pixels, and the model's
-narration carries the moment (usually offered to you as a choice first).
-It heals, and it deepens a bond the story remembers.
+When the story earns it, the game master can stage an **intimate scene**
+in two acts. Act 1 plays the `kiss` sheet once, planted on the pivot
+between Kael and Maren. Act 2 centers `bed_scene` in the 320×180 view;
+its last frames fade to black, and the last frame is a black hold. The
+scene then heals them, deepens the bond, and hands the morning after
+back to the director. `kiss()` is the shorter beat: act 1 only, no fade.
+Neither plays while blades are out. The narration is still the model's.
+
+Kael's own swings use `knight_combat`: an 8-frame slash and an 8-frame
+stab, alternating, flipped with his facing. The blow lands on the
+impact frame, with the existing blood spray plus a one-shot `blood_hit`
+overlay on the foe's chest.
 
 ### Modding the intimate scene
 
-The scene plays whatever spritesheet it finds — drop your own art at
-`assets/sprites/embrace_custom.png` and it overrides the shipped embrace:
-square frames laid side by side (frame width = sheet height), any frame
-count, played on a loop under the firelight veil. The shipped art stays at
-an embrace; what you put in the override file is up to you.
+`assets/sprites/overrides/kiss.png` and `bed_scene.png` (with their JSON)
+are what the game plays. The old square `embrace.png` strip is only the
+fallback when those sheets are missing. `embrace_custom.png` is still
+gitignored and is not the committed path.
 
 The lamp in the bottom-right corner is the Director: green when idle or after
 a turn that parsed, yellow while the model is thinking, orange when a turn is
@@ -170,8 +177,25 @@ keep the generated layout, the JSON can be omitted.
 | Sheet | Frame | Columns | What each row is |
 |---|---|---|---|
 | knight, princess, raider, cultist | 32×48 | 8 | idle, walk, talk, attack, hurt — and for each of those, side then front then back |
-| wolf | 48×32 | 8 | idle, walk, talk, attack, hurt (side only; the game flips it) |
-| dragon | 72×48 | 8 | idle, walk, talk, attack, hurt (side only) |
+| wolf | 48×32 | 8 | idle, walk, talk, attack, hurt (side only; the game flips it). Override pivot is `[22, 31]` |
+| dragon | 72×48 | 8 | idle, walk, talk, attack, hurt (side only). Fire stays inside the frame |
+| knight_combat | 64×48 | 8 | `slash` then `stab`, pivot `[32, 47]`, `impact_frame` 4 |
+| blood_hit | 32×32 | 6 | `slash` then `stab`, pivot `[14, 18]`, drawn on the foe's chest |
+| kiss | 64×64 | 8 | one `play` clip, pivot `[32, 63]`, not looped |
+| bed_scene | 192×120 | 10 | one `play` clip, centered; frames 7–9 fade to black |
+
+The six character sheets in `assets/sprites/overrides/` are AI-assisted
+art the loader prefers. The raider's attack is a repaint with the axe in
+hand. Removing an override falls back to the procedural sheet from
+`assets/generate_assets.py`.
+
+Room backgrounds in `assets/backgrounds/overrides/rooms/` (18 files,
+`forest`, `castle`, and `volcano`, six rooms each) replace the procedural
+rooms when present. Props in `assets/sprites/overrides/props/` are the
+larger set dressing; the room lays them left to right by real width, with
+at least 8px between them, inside x 40–280. Tall props (`bookshelf`,
+`door`, `statue`, `well`) stand at the wall. Kael walks to a prop's right
+edge plus 6px so he does not step into a wide chest or bed.
 
 Shorter clips leave the unused cells in the row empty. The foot pivot is
 the point the game plants on the floor (`pivot` in the JSON, usually the
@@ -231,10 +255,12 @@ the side-view walk.
 
 ## Tests
 
-Parser and director tests mock the LLM. They never call Ollama. They cover
-thinking-model output (`<think>` blocks and the separate thinking channel),
-`tool_calls` / `actions` / `function` wrappers, flat arguments, empty
-`say` / `narrate` lines, empty replies, and the one low-temperature retry.
+Parser and director tests mock the LLM. They never call Ollama or
+OpenRouter. They cover thinking-model output (`<think>` blocks and the
+separate thinking channel), `tool_calls` / `actions` / `function`
+wrappers, flat arguments, empty `say` / `narrate` lines, empty replies,
+the one low-temperature retry, sheet layouts, stride timing, romance and
+combat sheets, and background/prop override placement.
 
 ```
 pip install -r requirements.txt

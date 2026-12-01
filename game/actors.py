@@ -73,10 +73,22 @@ class Actor:
                 if self.direction == "side":
                     self.facing = flip
 
-    def begin_attack(self):
-        """Play the whole swing, timed from the sheet when it has one."""
-        self.attack_total = self._clip_length("attack", 0.32)
+    def begin_attack(self, kind=None):
+        """Play one swing. `kind` selects slash/stab on a combat sheet."""
+        self.attack_kind = kind
+        sheet, anim = self._attack_clip()
+        if sheet is not None and hasattr(sheet, "has") and sheet.has(anim):
+            self.attack_total = anim_duration(sheet.spec(anim))
+        else:
+            self.attack_total = self._clip_length("attack", 0.32)
         self.attack_t = self.attack_total
+
+    def _attack_clip(self):
+        kind = getattr(self, "attack_kind", None)
+        combat = getattr(self, "combat", None)
+        if kind and combat is not None and hasattr(combat, "has") and combat.has(kind):
+            return combat, kind
+        return self.frames, "attack"
 
     def hurt(self, dmg):
         if self.hurt_t > 0 or self.dead:
@@ -105,8 +117,10 @@ class Actor:
             return None
         if self.hurt_t > 0 and frames.has("hurt"):
             return "hurt"
-        if self.attack_t > 0 and frames.has("attack"):
-            return "attack"
+        if self.attack_t > 0:
+            _sheet, anim = self._attack_clip()
+            if hasattr(_sheet, "has") and _sheet.has(anim):
+                return anim
         if self.moving and frames.has("walk"):
             return "walk"
         if self.talking and frames.has("talk"):
@@ -115,37 +129,49 @@ class Actor:
             return "idle"
         return None
 
+    def _sheet_for(self, anim):
+        if anim == getattr(self, "attack_kind", None):
+            combat = getattr(self, "combat", None)
+            if combat is not None and hasattr(combat, "has") and combat.has(anim):
+                return combat
+        return self.frames
+
     def current_frame(self):
         frames = self.frames
         anim = self._anim_name()
         if anim is None:
             # bare dict of surfaces (tests, or a sheet from before layouts)
+            self._draw_sheet = frames
             return _legacy_frame(frames, self)
-        spec = frames.spec(anim)
-        direction = frames.direction(anim, self.direction)
+        sheet = self._sheet_for(anim)
+        self._draw_sheet = sheet
+        spec = sheet.spec(anim)
+        direction = sheet.direction(anim, self.direction)
         if anim == "walk":
             index = walk_frame(self.walk_dist, spec["frames"], spec.get("stride") or 32)
-        elif anim == "attack":
-            elapsed = self.attack_total - self.attack_t
-            index = frame_index(elapsed, spec["frames"], spec["fps"], spec.get("durations"), loop=False)
         elif anim == "hurt":
-            elapsed = self.hurt_total - self.hurt_t
+            elapsed = max(0.0, self.hurt_total - self.hurt_t)
+            index = frame_index(elapsed, spec["frames"], spec["fps"], spec.get("durations"), loop=False)
+        elif anim == "attack" or anim == getattr(self, "attack_kind", None):
+            elapsed = max(0.0, self.attack_total - self.attack_t)
             index = frame_index(elapsed, spec["frames"], spec["fps"], spec.get("durations"), loop=False)
         else:
             index = frame_index(self.anim_t, spec["frames"], spec["fps"], spec.get("durations"), loop=spec.get("loop", True))
-        return frames.frame(anim, index, direction)
+        return sheet.frame(anim, index, direction)
 
     def _blit_image(self):
         img = self.current_frame()
         if self.scale != 1:
             img = pygame.transform.scale_by(img, self.scale)
-        flip = self.facing < 0 and getattr(self.frames, "flip_side", True) and self.direction == "side"
+        sheet = getattr(self, "_draw_sheet", self.frames)
+        flip = self.facing < 0 and getattr(sheet, "flip_side", True) and self.direction == "side"
         if flip:
             img = pygame.transform.flip(img, True, False)
         return img, flip
 
     def _topleft(self, img, flipped):
-        pivot = getattr(self.frames, "pivot", None)
+        sheet = getattr(self, "_draw_sheet", self.frames)
+        pivot = getattr(sheet, "pivot", None)
         if not pivot:
             return int(self.x - img.get_width() / 2), int(self.y - img.get_height())
         px, py = pivot[0] * self.scale, pivot[1] * self.scale

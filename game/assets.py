@@ -24,6 +24,39 @@ def assets_exist():
         and os.path.exists(os.path.join(ASSETS, "backgrounds", "rooms", "forest_5.png"))
 
 
+def load_cutscene(name, assets_root=None):
+    """JSON+PNG pair under sprites/overrides/, else the generated sprites folder.
+
+    Used for kiss, bed_scene, knight_combat, and blood_hit. Missing pairs
+    return None so the procedural embrace and body attacks still run.
+    """
+    root = assets_root or ASSETS
+    for folder in ("sprites/overrides", "sprites"):
+        png = os.path.join(root, folder, name + ".png")
+        meta = os.path.join(root, folder, name + ".json")
+        if os.path.exists(png) and os.path.exists(meta):
+            return load_sprite(png, meta)
+    return None
+
+
+def prop_image_path(name, assets_root=None):
+    """Override prop PNG if one was dropped in, else the generated prop."""
+    root = assets_root or ASSETS
+    over = os.path.join(root, "sprites", "overrides", "props", name + ".png")
+    if os.path.exists(over):
+        return over
+    return os.path.join(root, "sprites", "props", name + ".png")
+
+
+def room_background_path(theme, index, assets_root=None):
+    """Sierra VGA room override if present, else the procedural room."""
+    root = assets_root or ASSETS
+    over = os.path.join(root, "backgrounds", "overrides", "rooms", f"{theme}_{index}.png")
+    if os.path.exists(over):
+        return over
+    return os.path.join(root, "backgrounds", "rooms", f"{theme}_{index}.png")
+
+
 def load_intimacy_frames():
     """Frames for the intimate scene, as a list, any count.
 
@@ -49,12 +82,15 @@ def load_all():
     for name in CAST:
         png, meta = resolve_sheet(name, ASSETS)
         art["sprites"][name] = load_sprite(png, meta)
+    for name in ("kiss", "bed_scene", "knight_combat", "blood_hit"):
+        sheet = load_cutscene(name)
+        if sheet is not None:
+            art["sprites"][name] = sheet
     for name in SINGLES:
         art["sprites"][name] = pygame.image.load(
             os.path.join(ASSETS, "sprites", name + ".png")).convert_alpha()
     art["sprites"]["props"] = {
-        name: pygame.image.load(
-            os.path.join(ASSETS, "sprites", "props", name + ".png")).convert_alpha()
+        name: pygame.image.load(prop_image_path(name)).convert_alpha()
         for name in PROPS
     }
     art["sprites"]["embrace"] = load_intimacy_frames()
