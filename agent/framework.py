@@ -14,6 +14,7 @@ onto the call object. `interpret_calls` accepts those shapes and rejects
 """
 import json
 import re
+import threading
 from collections import deque
 from dataclasses import dataclass, field
 
@@ -55,14 +56,22 @@ class Tool:
 class Memory:
     def __init__(self, limit=24):
         self.events = deque(maxlen=limit)
+        self._lock = threading.Lock()
 
     def add(self, text):
-        self.events.append(text)
+        with self._lock:
+            self.events.append(text)
 
     def render(self):
-        if not self.events:
+        with self._lock:
+            events = list(self.events)
+        if not events:
             return "(nothing yet)"
-        return "\n".join(f"- {e}" for e in self.events)
+        return "\n".join(f"- {e}" for e in events)
+
+    def snapshot(self):
+        with self._lock:
+            return list(self.events)
 
 
 def _as_text(content):
@@ -486,13 +495,18 @@ class Agent:
             "say and narrate must include a non-empty args.text."
         )
 
-    def _messages(self, observation):
+    def _messages(self, observation, facts=""):
+        chunks = [f"RECENT EVENTS:\n{self.memory.render()}\n"]
+        if facts:
+            chunks.append(
+                "DURABLE FACTS (engine truth; these survive when the event log wraps):\n"
+                f"{facts}\n"
+            )
+        chunks.append(f"CURRENT OBSERVATION:\n{observation}\n")
+        chunks.append("Respond with your JSON tool calls now.")
         return [
             {"role": "system", "content": self.system_prompt()},
-            {"role": "user", "content":
-                f"RECENT EVENTS:\n{self.memory.render()}\n\n"
-                f"CURRENT OBSERVATION:\n{observation}\n\n"
-                "Respond with your JSON tool calls now."},
+            {"role": "user", "content": "\n".join(chunks)},
         ]
 
     def _complete(self, messages, temperature):
@@ -513,13 +527,15 @@ class Agent:
             return dict(local.diag)
         return dict(getattr(self.client, "last_diag", None) or {})
 
-    def step(self, observation):
+    def step(self, observation, facts=""):
         """One perceive->reason->act cycle. Returns validated tool calls.
 
         On a parse failure, ask once more at a low temperature. Transport
         failures (`None`) are not retried — that would double a timeout.
+        `facts` is the engine's durable fact sheet, included verbatim when
+        the caller has one.
         """
-        messages = self._messages(observation)
+        messages = self._messages(observation, facts)
         raw, diag = self._complete(messages, STEP_TEMPERATURE)
         calls, outcome, rejected = interpret_calls(raw, self.tools)
         retries = 0

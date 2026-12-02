@@ -98,6 +98,8 @@ class Hotspot:
         self.x = x
         self.y = feet_y  # bottom-center anchor
         self.uses = 0
+        self.id = ""
+        self.locked = kind == "door"
 
     @property
     def rect(self):
@@ -123,7 +125,16 @@ class Room:
         pool = list(PROP_POOL[self.style])
         rng.shuffle(pool)
         for kind, x, feet in layout_props(pool, art["sprites"]["props"], rng):
-            self.hotspots.append(Hotspot(kind, art["sprites"]["props"][kind], x, feet))
+            spot = Hotspot(kind, art["sprites"]["props"][kind], x, feet)
+            self.hotspots.append(spot)
+        self._assign_ids()
+
+    def _assign_ids(self):
+        seen = {}
+        for spot in self.hotspots:
+            n = seen.get(spot.kind, 0)
+            seen[spot.kind] = n + 1
+            spot.id = f"r{self.index}_{spot.kind}" if n == 0 else f"r{self.index}_{spot.kind}_{n}"
 
     def hotspot_at(self, pos):
         for h in self.hotspots:

@@ -1,11 +1,13 @@
-"""The Story Director: an Agent that runs the show on a timer.
+"""The Story Director: an event-triggered agent.
 
-A worker thread ticks every `director_interval_seconds` (and on nudges
-from gameplay events, debounced). The first turn is scheduled as soon
-as a story opens. Each tick it asks the LLM for tool calls and pushes
-the validated calls into `out` for the game thread to execute. A reply
-that cannot be parsed is `parse_failed`, not `idle`. The render loop
-never waits on the model.
+Gameplay events land on a priority queue. Bursts coalesce for a short
+window so one model call sees the whole beat of action; dialogue choices,
+item uses, and beat advances flush immediately. A slow idle timer, off
+by default, is only an ambient fallback. Replies are stamped with the
+room, beat, and world version they were thinking about, and room/beat
+changes drop lines that would play in the wrong place.
+
+The render loop never waits on the model.
 """
 import queue
 import threading
@@ -13,6 +15,7 @@ import time
 
 from .framework import Agent, Tool
 from .trace import TRACE
+from game.story_rules import format_beat_line
 
 DIRECTOR_TOOLS = [
     Tool("say", "Speak a line of dialogue, shown on screen and voiced by TTS.",
@@ -22,16 +25,16 @@ DIRECTOR_TOOLS = [
          {"text": "the prose, under 500 chars"}),
     Tool("offer_choices", "Present the player 2-4 dialogue/action choices. Their pick comes back to you as an event.",
          {"prompt": "what Kael is responding to", "options": "array of 2-4 short first-person options"}),
-    Tool("give_item", "Put an item in Kael's inventory (clue, key, weapon, trophy).",
-         {"name": "short item name", "desc": "one-line description"}),
+    Tool("give_item", "Put an item in Kael's inventory. Prefer a catalog id from the story; a plain name still works.",
+         {"name": "short item name", "id": "optional catalog item_id", "desc": "one-line description"}),
     Tool("take_item", "Remove an item from Kael's inventory (used up, stolen, given).",
          {"name": "item name"}),
     Tool("skill_check", "Make Kael roll a stat. The engine rolls and you learn the outcome as an event.",
          {"stat": "vigor|wit|presence", "difficulty": "2-9", "reason": "what is being attempted"}),
-    Tool("set_objective", "Set the current beat's on-screen objective.",
+    Tool("set_objective", "Suggest a hint for the current beat. Authored requires stay in force; this does not skip them.",
          {"kind": "slay|search|talk|story", "value": "count for slay/search; npc name for talk; ignored for story",
-          "text": "objective text shown to the player"}),
-    Tool("advance_beat", "Declare the current beat resolved; the way forward opens.", {}),
+          "text": "short hint, not a new gate"}),
+    Tool("advance_beat", "Ask the engine to resolve the current beat. It succeeds only when that beat's requires are already true.", {}),
     Tool("spawn_encounter", "Start a fight in the current room.",
          {"kind": "raider|wolf|cultist", "count": "1-4"}),
     Tool("move_actor", "Bring a cast member into the current room, or send them away.",
@@ -60,15 +63,21 @@ PAYOFF: {payoff}
 DRAGON ROLE: {dragon_role}
 
 Game-mastering rules:
-- The events list shows what the player DID: rooms entered, props searched,
-  people spoken to, items used, choices picked, fights, deaths, skill results.
-  React to those deeds specifically — that is what makes the world feel alive.
+- The ENGINE owns game truth: flags, inventory, dialogue nodes, and beat
+  progression. You narrate, react, reveal clues, and offer choices. You do
+  not invent gates and you do not skip them.
+- DURABLE FACTS in the observation are canonical. The recent-events log is
+  only a rolling window and will wrap. Trust the fact sheet when they differ.
+- Local characters may already have spoken on the same instant the player
+  acted. Enrich and follow up. Do not repeat their line.
+- advance_beat succeeds only when the current beat's requires are already
+  true. If you call it early, the engine refuses and names what is missing.
+  Do not keep calling it to force the door.
 - When Kael talks to someone, answer with say() in their voice and usually
   offer_choices() so the player steers the conversation.
 - When the player searches or uses things, reward curiosity: narrate what it
   MEANS, give_item clues, or call skill_check for risky acts.
-- Serve the CURRENT beat; escalate pressure as beats advance. Call
-  advance_beat when the beat's business feels done — that unlocks new rooms.
+- Serve the CURRENT beat; escalate pressure as beats advance.
 - On the final beat, stage the payoff in the lair per the dragon's role and
   pay the promise.
 - Desire is part of adult stories. When the story has EARNED it — trust built,
@@ -123,14 +132,48 @@ class ItemGrace:
         return item_use_fallback(item, target)
 
 
+# Tools the engine drops when the reply belongs to an older room or beat.
+# Inventory and beat requests are checked again on the game thread.
+STALE_ROOM_TOOLS = frozenset({
+    "say", "narrate", "offer_choices", "spawn_encounter",
+    "move_actor", "kiss", "intimate_scene", "harm",
+})
+
+
+def filter_stale_calls(calls, stamped, current):
+    """Drop scene-local calls whose room or beat no longer matches.
+
+    `stamped` and `current` are (room_idx, beat_idx, state_version).
+    A newer state_version in the same room and beat is still the same
+    scene — the player kept acting — so those calls are kept.
+    """
+    if not stamped or not current:
+        return list(calls)
+    if (stamped[0], stamped[1]) == (current[0], current[1]):
+        return list(calls)
+    kept = []
+    for call in calls:
+        tool = call.get("tool") if isinstance(call, dict) else None
+        if tool in STALE_ROOM_TOOLS:
+            TRACE.log("stale_drop", tool=tool, stamped=list(stamped), current=list(current))
+            continue
+        kept.append(call)
+    return kept
+
+
 class Director:
     def __init__(self, client, cfg):
         self.client = client
         self.cfg = cfg
+        # Kept so a story-open still looks immediate to older callers.
+        # The worker does not poll on this interval.
         self.interval = max(10, int(cfg.get("director_interval_seconds", 60)))
+        self.idle_ambient = max(0, int(cfg.get("director_idle_ambient_seconds", 0) or 0))
+        self.debounce = max(0.0, float(cfg.get("director_debounce_seconds", 0.6) or 0.6))
         self.out = queue.Queue()
         self.agent = None
         self.snapshot_provider = None  # set by the game: () -> str
+        self.facts_provider = None     # set by the game: () -> durable fact sheet
         self._nudge = threading.Event()
         self._stop = threading.Event()
         self._thread = None
@@ -138,26 +181,35 @@ class Director:
         self._busy = False
         self.status = "idle"
         self.debug = {}
+        self._queue = []
+        self._seq = 0
+        self._q_lock = threading.Lock()
+        self._lock = threading.Lock()
+        self._generation = (0, 0, 0)
 
     # ------------------------------------------------------------ lifecycle
 
     def start(self, story):
         self.stop()
+        beats = story.get("beats") or []
         persona = PERSONA.format(
             content_directive=self.cfg.get("content_directive", ""),
             title=story["title"], promise=story["promise"],
-            beats=" | ".join(f"{i+1}. {b}" for i, b in enumerate(story["beats"])),
+            beats=" | ".join(format_beat_line(i, b) for i, b in enumerate(beats)),
             payoff=story["payoff"], dragon_role=story["dragon_role"])
         self.agent = Agent("director", persona, DIRECTOR_TOOLS, self.client,
                            memory_limit=int(self.cfg.get("director_memory_limit", 48)))
-        self._stop.clear()
+        self._stop = threading.Event()
+        stop = self._stop
         self._nudge.clear()
-        # Opening lines cover a fraction of a second, not a full interval.
-        # Back-date the last tick so the worker's first wait is short and
-        # the 5s rate limit does not swallow the opening turn.
+        with self._q_lock:
+            self._queue.clear()
+            self._seq = 0
+        # Back-date so anything still measuring "time since a tick" sees
+        # the opening as already due. The worker itself waits on events.
         self._last_tick = time.monotonic() - self.interval
         self.status = "summoned"
-        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread = threading.Thread(target=lambda: self._run(stop), daemon=True)
         self._thread.start()
 
     def stop(self):
@@ -174,14 +226,33 @@ class Director:
             TRACE.log("event", text=event_text)
 
     def request_tick(self, reason, force=False):
-        """Event nudge (beat done, near-death, boss). Debounced to 15 s
-        unless forced (still rate-limited to one tick per 5 s)."""
-        if force or time.monotonic() - self._last_tick >= 15:
-            if self.agent:
-                self.agent.memory.add(f"URGENT: {reason}")
-            if not self._busy:
-                self.status = "summoned"
-            self._nudge.set()
+        """Queue a director look. `force` flushes immediately (F5, death).
+
+        Ordinary nudges share the coalesce window with gameplay events.
+        """
+        if self.agent:
+            self.agent.memory.add(f"URGENT: {reason}")
+        self.post_batch([{"reason": str(reason), "force": bool(force)}],
+                        priority=0 if force else 10)
+
+    def post_batch(self, events, priority=10):
+        """Queue events for the next model call. Lower priority runs first."""
+        now = time.monotonic()
+        with self._q_lock:
+            for ev in events or []:
+                self._seq += 1
+                self._queue.append((int(priority), self._seq, now, ev))
+        if not self._busy:
+            self.status = "summoned"
+        self._nudge.set()
+
+    def note_generation(self, room_idx, beat_idx, state_version):
+        with self._lock:
+            self._generation = (int(room_idx), int(beat_idx), int(state_version))
+
+    def _gen_snapshot(self):
+        with self._lock:
+            return self._generation
 
     def converse(self, text, callback):
         """Out-of-character console chat with the director. Runs on its own
@@ -231,21 +302,77 @@ class Director:
 
     # ------------------------------------------------------------ worker
 
-    def _run(self):
-        while not self._stop.is_set():
-            timeout = max(0.5, self.interval - (time.monotonic() - self._last_tick))
-            nudged = self._nudge.wait(timeout=timeout)
-            self._nudge.clear()
-            if self._stop.is_set():
+    def _run(self, stop):
+        while not stop.is_set():
+            timeout = self.idle_ambient if self.idle_ambient > 0 else None
+            signaled = self._nudge.wait(timeout)
+            if stop.is_set():
                 return
-            if time.monotonic() - self._last_tick < 5 or self._busy:
-                if nudged:  # don't drop the request (this ate F5 presses):
-                    self._nudge.set()  # keep it armed and retry shortly
-                    time.sleep(1.0)
+            if not signaled:
+                self._tick([])
                 continue
-            self._tick()
+            batch = self._coalesce(stop)
+            if stop.is_set():
+                return
+            self._tick(batch)
 
-    def _tick(self):
+    def _pull(self):
+        with self._q_lock:
+            items = list(self._queue)
+            self._queue.clear()
+            return items
+
+    def _coalesce(self, stop):
+        """Fold a burst into one batch.
+
+        Priority 0 (choice, item use, beat advance, forced tick) flushes
+        immediately. Anything else waits out the debounce window so a
+        room entry and the line it provoked ride together.
+        """
+        self._nudge.clear()
+        held = self._pull()
+        if not held:
+            return []
+        while not stop.is_set():
+            priority = min(item[0] for item in held)
+            if priority <= 0:
+                return [item[3] for item in held]
+            oldest = min(item[2] for item in held)
+            remain = self.debounce - (time.monotonic() - oldest)
+            if remain <= 0:
+                return [item[3] for item in held]
+            self._nudge.wait(remain)
+            if stop.is_set():
+                return [item[3] for item in held]
+            self._nudge.clear()
+            more = self._pull()
+            if more:
+                held.extend(more)
+                continue
+            return [item[3] for item in held]
+        return [item[3] for item in held]
+
+    def _observation(self, batch):
+        base = ""
+        if self.snapshot_provider:
+            try:
+                base = self.snapshot_provider() or ""
+            except Exception:
+                base = ""
+        lines = []
+        for ev in batch or []:
+            if hasattr(ev, "to_log_line"):
+                lines.append(ev.to_log_line())
+            elif isinstance(ev, dict) and ev.get("reason"):
+                lines.append(f"URGENT: {ev['reason']}")
+            else:
+                lines.append(str(ev))
+        if not lines:
+            return base
+        body = "\n".join(f"- {line}" for line in lines)
+        return f"{base}\n\nEVENTS THIS TURN:\n{body}"
+
+    def _tick(self, batch=None):
         if not (self.agent and self.snapshot_provider):
             return
         startup = getattr(self.client, "startup_error", None)
@@ -264,11 +391,21 @@ class Director:
         self._busy = True
         self.status = "thinking"
         self._last_tick = time.monotonic()
+        generation = self._gen_snapshot()
         try:
-            observation = self.snapshot_provider()
-            calls = self.agent.step(observation)
+            observation = self._observation(batch)
+            facts = ""
+            if self.facts_provider:
+                try:
+                    facts = self.facts_provider() or ""
+                except Exception:
+                    facts = ""
+            calls = self.agent.step(observation, facts=facts)
+            calls = filter_stale_calls(calls, generation, self._gen_snapshot())
             for c in calls:
-                self.out.put(c)
+                queued = dict(c)
+                queued["generation"] = generation
+                self.out.put(queued)
                 if c["tool"] in ("say", "narrate"):
                     who = c["args"].get("speaker", "narrator")
                     self.agent.memory.add(f'{who} said: "{c["args"].get("text", "")}"')

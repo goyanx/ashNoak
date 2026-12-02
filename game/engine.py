@@ -1,8 +1,9 @@
-"""Point-and-click scene machine + the wiring between play and the Director.
+"""Point-and-click scene machine. The engine owns the truth.
 
-Flow of a click: hover resolve -> walk-to -> arrival executes the action ->
-the deed is written into the Director's memory -> the Director answers on
-its next tick (or a forced one) with dialogue, choices, items, checks."""
+A click becomes a typed event on the bus. World state, local NPC lines,
+and story gates run before the frame ends. The director is told afterwards
+and may narrate — it does not get to skip a beat.
+"""
 import array
 import json
 import math
@@ -20,8 +21,19 @@ from agent.tts import Speaker
 
 from . import assets as assets_mod
 from .actors import Actor, Foe, Item, Player
-from .rooms import FLOOR_TOP, NPC_EXAMINE, Stage
+from .events import (
+    BeatAdvanced, ChoicePicked, DialogueNodeReached, EnteredRoom, EventBus,
+    FlagSet, FoeKilled, ItemGiven, ItemTaken, ItemUsed, NpcTalked, PlayerDied,
+    Searched,
+)
+from .reactions import match_reaction
+from .rooms import FLOOR_TOP, NPC_EXAMINE, Hotspot, Stage
 from .settings import CONFIG, FPS, IH, IW, ROOT, SCALE
+from .state import WorldState, slug, world_from_save
+from .story_rules import (
+    beat_text, evaluate, fact_sheet, hud_objective, normalize_story,
+    props_for_beat, resolve_item, unmet, advance_decision,
+)
 from .spritekit import anim_duration, frame_index, impact_time
 from .ui import (BAR_H, BottomBar, ChoicePanel, Console, DialogueBox, Fonts,
                  ModelSelect, StorySelect, draw_cursor, wrap)
@@ -35,6 +47,9 @@ DEFAULT_OBJECTIVES = [
     ("search", 2, "Dig deeper. Something is missing"),
     ("slay", 4, "They know. They are coming"),
 ]
+HIGH_EVENTS = {
+    "ChoicePicked", "ItemUsed", "BeatAdvanced", "PlayerDied", "DialogueNodeReached",
+}
 STAT_NAMES = ("vigor", "wit", "presence")
 SAVE_PATH = os.path.join(ROOT, "saves", "quicksave.json")
 
@@ -111,6 +126,19 @@ class Game:
         self.forge.start()
         self.director = Director(self.client, CONFIG)
         self.item_grace = ItemGrace()
+        self.bus = EventBus()
+        self.world = WorldState()
+        self._director_batch = []
+        self._reaction_handled = False
+        self.fact_text = ""
+        self.dialogue_node = ""
+        self.director_hint = ""
+        self._advancing = False
+        self.bus.subscribe(self._on_world)
+        self.bus.subscribe(self._on_reaction)
+        self.bus.subscribe(self._on_rules)
+        self.bus.subscribe(self._on_director_event)
+        self.director.facts_provider = lambda: self.fact_text
         self.strikes = []
         self.blood_hits = []
         self._swing = 0
@@ -244,13 +272,15 @@ class Game:
             self.console.log("/beats   story beats (same as holding TAB)")
             return
         if low == "/events":
-            events = list(self.director.agent.memory.events) if self.director.agent else []
+            events = self.director.agent.memory.snapshot() if self.director.agent else []
             self.console.log(f"-- director memory ({len(events)} events) --", (216, 168, 50))
             for e in events or ["(nothing yet)"]:
                 self.console.log("  " + str(e), (150, 155, 175))
             return
         if low == "/state":
             self.console.log("-- snapshot sent to the LLM each tick --", (216, 168, 50))
+            if self.fact_text:
+                self.console.log(self.fact_text, (150, 155, 175))
             self.console.log(self.snapshot_text, (150, 155, 175))
             return
         if low == "/beats":
@@ -259,7 +289,8 @@ class Game:
                 return
             for i, b in enumerate(self.story["beats"]):
                 mark = "DONE" if i < self.beat else ("NOW " if i == self.beat else "... ")
-                self.console.log(f"{mark} {i + 1}. {b if i <= self.beat else '(not yet revealed)'}",
+                shown = beat_text(b) if i <= self.beat else "(not yet revealed)"
+                self.console.log(f"{mark} {i + 1}. {shown}",
                                  (110, 160, 110) if i < self.beat else (150, 155, 175))
             return
         if self.director.agent is None:
@@ -329,9 +360,9 @@ class Game:
 
     # ================================================================ story setup
 
-    def start_story(self, story):
-        self.story = story
-        TRACE.log("story_start", story=story)
+    def start_story(self, story, announce=True):
+        self.story = normalize_story(story)
+        TRACE.log("story_start", story=self.story)
         spr = self.art["sprites"]
         self.stage = Stage(story["theme"], self.art, seed=hash(story["title"]) & 0xFFFF)
         self.player = Player(spr["knight"], 60, FLOOR_TOP + 28)
@@ -362,13 +393,20 @@ class Game:
         self.choices = ChoicePanel(self.fonts)
         self.bar = BottomBar(self.fonts, self.art)
         self.objective = None
+        self.director_hint = ""
+        self.dialogue_node = ""
+        self._advancing = False
+        self.world = WorldState()
+        self._seed_hotspots()
         self.set_default_objective()
-        for line in story["opening_lines"]:
+        for line in self.story["opening_lines"]:
             self.dialogue.push(line["speaker"], line["text"])
         self.item_grace.cancel()
-        self.director.start(story)
-        self.director.remember(f"Story began in {self.stage.room.name}. "
-                               f"Opening promise: {story['promise']}")
+        self.director.facts_provider = lambda: self.fact_text
+        self.director.start(self.story)
+        if announce:
+            self._emit_room(self.stage.room)
+        self._refresh_facts()
         self.state = "play"
         self.paused = False
 
@@ -386,7 +424,7 @@ class Game:
             "unlocked": self.stage.unlocked,
             "player": {"x": self.player.x, "y": self.player.y, "hp": self.player.hp,
                        "kills": self.player.kills, "stats": self.player.stats,
-                       "inventory": [{"name": i.name, "desc": i.desc}
+                       "inventory": [{"name": i.name, "desc": i.desc, "item_id": i.item_id}
                                      for i in self.player.inventory]},
             "princess": {"hp": self.princess.hp, "room": self.princess_room},
             "dragon_room": self.dragon_room,
@@ -404,6 +442,7 @@ class Game:
                              for i, room in enumerate(self.stage.rooms)},
             "director_memory": list(self.director.agent.memory.events)
                                if self.director.agent else [],
+            "world": self.world.to_dict(),
         }
         try:
             os.makedirs(os.path.dirname(SAVE_PATH), exist_ok=True)
@@ -424,7 +463,7 @@ class Game:
             return False
         # start_story rebuilds the stage/actors/director for this outline,
         # then the saved state is laid over the top
-        self.start_story(data["story"])
+        self.start_story(data["story"], announce=False)
         self.dialogue.queue.clear()
         self.dialogue.current = None
         self.beat = int(data["beat"])
@@ -437,7 +476,10 @@ class Game:
         self.player.hp = int(p["hp"])
         self.player.kills = int(p["kills"])
         self.player.stats = {k: int(v) for k, v in p["stats"].items()}
-        self.player.inventory = [Item(i["name"], i["desc"]) for i in p["inventory"]]
+        self.player.inventory = [
+            Item(i["name"], i.get("desc", ""), i.get("item_id") or "")
+            for i in p.get("inventory") or []
+        ]
         self.princess.hp = int(data["princess"]["hp"])
         self.princess_room = data["princess"]["room"]
         if self.princess_room == self.stage.current:
@@ -465,6 +507,14 @@ class Game:
                 self.director.agent.memory.add(event)
             self.director.remember("The player resumed this story from a saved game. "
                                    "Pick up the thread; do not restart the tale.")
+        self.world = world_from_save(data)
+        self._seed_hotspots()
+        for spot_id, spot in self.world.hotspots.items():
+            for room in self.stage.rooms:
+                for hotspot in room.hotspots:
+                    if hotspot.id == spot_id:
+                        hotspot.locked = bool(spot.get("locked"))
+        self._refresh_facts()
         self.state = "play"
         self.paused = False
         self.dialogue.push("narrator",
@@ -484,6 +534,7 @@ class Game:
         self.beat_kills = 0
         self.beat_searches = 0
         self.talked_this_beat = set()
+        self.director_hint = ""
         if self.beat >= BEATS:
             if self.story["dragon_role"] == "villain":
                 self.objective = {"kind": "slay_dragon", "value": 1,
@@ -491,6 +542,15 @@ class Game:
             else:
                 self.objective = {"kind": "talk_dragon", "value": 1,
                                   "text": "Face Vexuragh. Hear the truth."}
+            return
+        spec = self.beat_spec()
+        if spec and spec.get("requires"):
+            self.objective = {"kind": "story", "value": 0,
+                              "text": spec.get("objective") or beat_text(spec)}
+            reqs = " ".join(spec["requires"])
+            if "killed" in reqs:
+                self.ensure_foes(2)
+            self._ensure_story_props()
             return
         kind, value, text = DEFAULT_OBJECTIVES[self.beat % len(DEFAULT_OBJECTIVES)]
         self.objective = {"kind": kind, "value": value, "text": text}
@@ -512,6 +572,9 @@ class Game:
         return f
 
     def objective_complete(self):
+        spec = self.beat_spec() if self.story else None
+        if spec and spec.get("requires"):
+            return False
         o = self.objective
         if o is None:
             return False
@@ -530,12 +593,17 @@ class Game:
                     and pygame.time.get_ticks() - self.payoff_talk_t > 25000)
         return False  # "story": only advance_beat resolves it
 
-    def complete_beat(self, via_director=False):
+    def complete_beat(self, via_director=False, via_rules=False):
         self.sfx["beat"].play()
         if self.beat < BEATS:
-            src = "the director advanced the story" if via_director else "objective completed"
-            self.director.remember(
-                f"Beat {self.beat + 1} resolved ({src}): {self.story['beats'][self.beat]}")
+            if via_director:
+                via = "director"
+            elif via_rules:
+                via = "rules"
+            else:
+                via = "objective"
+            text = beat_text(self.story["beats"][self.beat])
+            done = self.beat
             self.beat += 1
             self.stage.unlocked = min(len(self.stage.rooms), self.beat + 1)
             self.set_default_objective()
@@ -543,15 +611,13 @@ class Game:
                 self.enter_payoff()
             else:
                 self.dialogue.push("narrator", "The way forward is open.")
-                self.director.request_tick(f"beat {self.beat + 1} has begun", force=True)
+            self.bus.emit(BeatAdvanced(done, text, via))
         elif not self.payoff_done:
             self.finish_payoff()
 
     def enter_payoff(self):
         self.stage.unlocked = len(self.stage.rooms)
-        self.director.remember("FINAL PHASE: stage the payoff in the lair. "
-                               f"Payoff to deliver: {self.story['payoff']}")
-        self.director.request_tick("the payoff phase has begun", force=True)
+        self.world.set_flag("payoff")
         self.dragon_room = len(self.stage.rooms) - 1
         if self.story["dragon_role"] == "villain":
             self.dragon_villain_pending = True
@@ -564,10 +630,269 @@ class Game:
         self.director.stop()
         self.speaker.say("narrator", self.story["payoff"])
 
+    # ================================================================ events
+
+    def beat_spec(self):
+        beats = (self.story or {}).get("beats") or []
+        if 0 <= self.beat < len(beats) and isinstance(beats[self.beat], dict):
+            return beats[self.beat]
+        if 0 <= self.beat < len(beats):
+            return {"text": beat_text(beats[self.beat]), "requires": [], "on_complete": []}
+        return None
+
+    def _reaction_ctx(self):
+        return {
+            "title": (self.story or {}).get("title", ""),
+            "theme": (self.story or {}).get("theme", ""),
+            "beat": self.beat,
+            "room_idx": self.stage.current if getattr(self, "stage", None) else -1,
+        }
+
+    def _emit(self, event):
+        self._reaction_handled = False
+        self.bus.emit(event)
+        return self._reaction_handled
+
+    def _on_world(self, event):
+        self.world.apply_event(event)
+        if isinstance(event, Searched):
+            self.world.set_flag(f"searched_during_beat_{self.beat}")
+            if event.hotspot_id:
+                self.world.set_flag(f"searched_{event.hotspot_id}")
+        elif isinstance(event, FoeKilled):
+            self.world.set_flag(f"killed_during_beat_{self.beat}")
+
+    def _on_reaction(self, event):
+        if not getattr(self, "dialogue", None) or self.story is None:
+            return
+        reaction = match_reaction(event, self._reaction_ctx())
+        if reaction is None:
+            return
+        if reaction.node_id and reaction.node_id in self.world.reached_dialogue:
+            return
+        self._reaction_handled = True
+        self._apply_effects(reaction.effects)
+        if reaction.line:
+            self.dialogue.push(reaction.speaker, reaction.line)
+        if reaction.choices:
+            self.choices.set(
+                reaction.line or "Choose.",
+                [c.get("text", "") for c in reaction.choices],
+                ids=[c.get("choice_id") for c in reaction.choices],
+            )
+        if reaction.node_id:
+            self.dialogue_node = reaction.node_id
+            self.bus.emit(DialogueNodeReached(
+                reaction.node_id, reaction.speaker, reaction.npc_id,
+            ))
+
+    def _on_rules(self, event):
+        if self._advancing or isinstance(event, BeatAdvanced):
+            return
+        if self.story is None or self.beat >= BEATS:
+            return
+        spec = self.beat_spec()
+        if not spec or not spec.get("requires"):
+            return
+        if not evaluate(event, self.world, spec):
+            return
+        self._advancing = True
+        try:
+            self._apply_effects(spec.get("on_complete") or [])
+            self.complete_beat(via_rules=True)
+        finally:
+            self._advancing = False
+
+    def _on_director_event(self, event):
+        self._director_batch.append(event)
+        if self.bus.depth != 1:
+            return
+        batch = self._director_batch
+        self._director_batch = []
+        high = any(
+            type(ev).__name__ in HIGH_EVENTS or (
+                isinstance(ev, FoeKilled) and ev.kind == "dragon")
+            for ev in batch
+        )
+        for ev in batch:
+            if hasattr(ev, "to_log_line"):
+                self.director.remember(ev.to_log_line())
+        self.director.post_batch(batch, 0 if high else 10)
+        self._note_gen()
+        self._refresh_facts()
+
+    def _apply_effects(self, effects):
+        for effect in effects or []:
+            effect = str(effect)
+            if effect == "unlock_room":
+                self.stage.unlocked = min(
+                    len(self.stage.rooms), max(self.stage.unlocked, self.beat + 2))
+            elif effect == "dragon_here":
+                self.dragon_room = self.stage.current
+                self.dragon_actor.x = min(IW - 40, self.player.x + 46)
+                self.dragon_actor.y = self.player.y
+                self.dragon_actor.stop()
+            elif effect == "princess_here":
+                self.princess_room = self.stage.current
+            elif effect.startswith("set_flag:"):
+                name = effect.split(":", 1)[1]
+                if name and name not in self.world.flags:
+                    self.bus.emit(FlagSet(name))
+            elif effect.startswith("give_item:"):
+                self._grant_catalog(effect.split(":", 1)[1])
+            elif effect.startswith("spawn:"):
+                kind = effect.split(":", 1)[1]
+                if kind in ENEMY_KINDS or kind == "dragon":
+                    self.spawn_foe(kind)
+
+    def _grant_catalog(self, item_id):
+        for it in (self.story or {}).get("items") or []:
+            if it.get("id") == item_id:
+                return self._grant_item(it["id"], it["name"], it.get("desc") or "")
+        return self._grant_item(item_id, item_id.replace("_", " ").title(), "")
+
+    def _grant_item(self, item_id, name, desc):
+        item_id = slug(item_id)
+        name = str(name or item_id)[:24]
+        if not name:
+            return False
+        if self.player.has_item(name) or self.player.has_item(item_id):
+            return False
+        if len(self.player.inventory) >= 8:
+            return False
+        self.player.inventory.append(Item(name, str(desc or "")[:90], item_id))
+        self.bus.emit(ItemGiven(item_id, name, str(desc or "")[:90]))
+        self.dialogue.push("narrator", f"Taken: {name}.")
+        self.sfx["pick"].play()
+        return True
+
+    def _director_advance(self):
+        spec = self.beat_spec()
+        if self.beat >= BEATS:
+            self.complete_beat(via_director=True)
+            return
+        if spec and spec.get("requires"):
+            allowed, missing = advance_decision(self.world, spec)
+            if not allowed:
+                note = "Still needed: " + ", ".join(missing)
+                self.dialogue.push("narrator", note[:180])
+                self.director.remember(f"advance_beat refused. {note}")
+                self.console.log("* advance_beat refused", (180, 140, 80))
+                return
+            self._apply_effects(spec.get("on_complete") or [])
+        self.complete_beat(via_director=True)
+
+    def _set_objective(self, args):
+        kind = args.get("kind")
+        if kind not in ("slay", "search", "talk", "story") or self.beat >= BEATS:
+            self.director.remember(f"set_objective ignored: kind {kind}.")
+            return
+        spec = self.beat_spec()
+        hint = str(args.get("text") or "").strip()[:80]
+        if spec and spec.get("requires"):
+            if hint:
+                self.director_hint = hint
+                self.director.remember(
+                    f"Director hint: {hint}. The beat still gates on "
+                    + ", ".join(spec["requires"]) + ".")
+            return
+        value = args.get("value", 3)
+        if kind in ("slay", "search"):
+            try:
+                value = max(1, min(8, int(float(value or 3))))
+            except (TypeError, ValueError):
+                value = 3
+        self.objective = {"kind": kind, "value": value, "text": hint or "New purpose"}
+        self.beat_kills = self.beat_searches = 0
+        self.talked_this_beat = set()
+        if kind == "slay":
+            self.ensure_foes(value)
+
+    def _stale_call(self, call):
+        gen = call.get("generation")
+        if not gen or not getattr(self, "stage", None):
+            return False
+        from agent.director import STALE_ROOM_TOOLS
+        try:
+            room, beat = int(gen[0]), int(gen[1])
+        except (TypeError, ValueError, IndexError):
+            return False
+        if (room, beat) == (self.stage.current, self.beat):
+            return False
+        return call.get("tool") in STALE_ROOM_TOOLS
+
+    def _seed_hotspots(self):
+        if not getattr(self, "stage", None):
+            return
+        for room in self.stage.rooms:
+            for spot in room.hotspots:
+                if not spot.id:
+                    spot.id = f"r{room.index}_{spot.kind}"
+                self.world.note_hotspot(spot.id, spot.kind, room.index, locked=spot.locked)
+
+    def _ensure_story_props(self):
+        title = (self.story or {}).get("title", "")
+        for room_index, kind in props_for_beat(title, self.beat):
+            self._ensure_hotspot(room_index, kind)
+
+    def _ensure_hotspot(self, room_index, kind):
+        if not (0 <= room_index < len(self.stage.rooms)):
+            return None
+        room = self.stage.rooms[room_index]
+        for spot in room.hotspots:
+            if spot.kind == kind:
+                if not spot.id:
+                    spot.id = f"r{room_index}_{kind}"
+                self.world.note_hotspot(spot.id, kind, room_index, locked=spot.locked)
+                return spot
+        img = self.art["sprites"]["props"][kind]
+        spot = Hotspot(kind, img, 200, 140)
+        spot.id = f"r{room_index}_{kind}"
+        room.hotspots.append(spot)
+        self.world.note_hotspot(spot.id, kind, room_index, locked=False)
+        return spot
+
+    def _emit_room(self, room):
+        props = tuple(h.kind for h in room.hotspots)
+        self._emit(EnteredRoom(room.index, room.name, room.style, props))
+        spec = self.beat_spec()
+        reqs = " ".join((spec or {}).get("requires") or [])
+        if "killed" in reqs or "cultist" in reqs:
+            alive = [f for f in self.foes.get(room.index, []) if not f.dead]
+            if not alive:
+                kind = "cultist" if "cultist" in reqs else "raider"
+                self.spawn_foe(kind)
+
+    def _note_gen(self):
+        if not getattr(self, "stage", None) or not getattr(self, "world", None):
+            return
+        self.director.note_generation(self.stage.current, self.beat, self.world.state_version)
+
+    def _refresh_facts(self):
+        if not getattr(self, "world", None) or not self.story:
+            self.fact_text = ""
+            return
+        self.fact_text = fact_sheet(self.world, self.story, self.beat)
+
+    def hud_text(self):
+        spec = self.beat_spec()
+        if spec and spec.get("requires") and self.beat < BEATS:
+            line = hud_objective(spec, self.world)
+            if self.director_hint and "—" not in line:
+                line = f"{line} — {self.director_hint}"
+            return line[:78]
+        if self.objective:
+            return self.objective.get("text") or ""
+        return ""
+
     # ================================================================ director dispatch
 
     def dispatch(self, call):
         tool, a = call["tool"], call["args"]
+        if self._stale_call(call):
+            self.console.log(f"* dropped stale {tool}", (140, 120, 90))
+            TRACE.log("stale_dispatch", tool=tool, args=a)
+            return
         # Any real call is an answer to a pending item use.
         self.item_grace.cancel()
         if tool in ("say", "narrate"):
@@ -594,30 +919,27 @@ class Game:
                 if opts:
                     self.choices.set(str(a.get("prompt", ""))[:120], opts)
             elif tool == "give_item":
-                name = str(a.get("name", "")).strip()[:24]
-                if name and not self.player.has_item(name) and len(self.player.inventory) < 8:
-                    self.player.inventory.append(Item(name, str(a.get("desc", ""))[:90]))
-                    self.dialogue.push("narrator", f"Taken: {name}.")
-                    self.sfx["pick"].play()
+                granted = resolve_item(self.story, a)
+                if not granted:
+                    self.director.remember("give_item refused: empty name.")
+                    return
+                self._grant_item(granted["id"], granted["name"], granted["desc"])
             elif tool == "take_item":
-                if self.player.remove_item(str(a.get("name", ""))):
+                name = str(a.get("name") or a.get("id") or "")
+                removed = None
+                for item in list(self.player.inventory):
+                    if item.name.lower() == name.lower() or item.item_id == slug(name):
+                        removed = item
+                        break
+                if removed and self.player.remove_item(removed.item_id):
                     self.selected_item = None
+                    self.bus.emit(ItemTaken(removed.item_id, removed.name))
             elif tool == "skill_check":
                 self.do_skill_check(a)
             elif tool == "set_objective":
-                kind = a.get("kind")
-                if kind in ("slay", "search", "talk", "story") and self.beat < BEATS:
-                    value = a.get("value", 3)
-                    if kind in ("slay", "search"):
-                        value = max(1, min(8, int(float(value or 3))))
-                    self.objective = {"kind": kind, "value": value,
-                                      "text": str(a.get("text", ""))[:80] or "New purpose"}
-                    self.beat_kills = self.beat_searches = 0
-                    self.talked_this_beat = set()
-                    if kind == "slay":
-                        self.ensure_foes(value)
+                self._set_objective(a)
             elif tool == "advance_beat":
-                self.complete_beat(via_director=True)
+                self._director_advance()
             elif tool == "spawn_encounter":
                 kind = a.get("kind") if a.get("kind") in ENEMY_KINDS else "raider"
                 for _ in range(max(1, min(4, int(float(a.get("count", 2)))))):
@@ -690,6 +1012,10 @@ class Game:
         self.princess.hp = min(self.princess.max_hp, self.princess.hp + 2)
         self.embers.clear()
         who = "Maren" if scene["partner"] == "princess" else scene["partner"]
+        npc = self.world._npc("princess" if scene["partner"] == "princess" else slug(who))
+        npc["bond"] = self.bond
+        npc["mood"] = "close"
+        self.world.touch()
         if scene.get("kiss_only"):
             self.director.remember(
                 f"Kael and {who} kissed in {self.stage.room.name} (bond is now "
@@ -759,8 +1085,8 @@ class Game:
             picked = self.choices.mouse(self.mouse, click)
             if picked:
                 self.dialogue.push("knight", picked)
-                self.director.remember(f'Kael chose: "{picked}"')
-                self.director.request_tick("the player made a choice", force=True)
+                choice_id = self.choices.last_id or slug(picked)
+                self._emit(ChoicePicked(choice_id, picked, self.dialogue_node or ""))
             self.dialogue.update(dt)
             self.drain_director()
             return
@@ -923,29 +1249,25 @@ class Game:
                 item = self.player.inventory[self.selected_item]
                 self.selected_item = None
                 self.dialogue.push("narrator", f"You try the {item.name} on the {h.kind}...")
-                self.director.remember(
-                    f"Kael USED the item '{item.name}' on the {h.kind} in {room.name}. "
-                    "Decide what happens; narrate it.")
-                self.director.request_tick("an item was used", force=True)
-                self.item_grace.arm(item.name, h.kind)
+                self.item_grace.cancel()
+                handled = self._emit(ItemUsed(
+                    item.item_id, item.name, h.id or h.kind, h.kind, room.index))
+                if not handled:
+                    self.item_grace.arm(item.name, h.kind)
             else:
                 self.beat_searches += 1
                 self.dialogue.push("narrator", h.examine_line())
-                self.director.remember(
-                    f"Kael searched the {h.kind} in {room.name} "
-                    f"(search #{h.uses} of that {h.kind}).")
-                self.director.request_tick("the player searched something")
+                self._emit(Searched(
+                    h.id or f"r{room.index}_{h.kind}", h.kind, room.index, room.name, h.uses))
         elif kind == "npc":
             who = target[1]
             self.talked_this_beat.add(who)
             if who == "dragon" and self.beat >= BEATS and self.payoff_talk_t is None:
                 self.payoff_talk_t = pygame.time.get_ticks()
             pretty = "Maren" if who == "princess" else "Vexuragh"
-            self.dialogue.push("narrator", f"{pretty} turns to you.")
-            self.director.remember(
-                f"Kael SPEAKS TO {pretty} in {room.name}. Respond in their voice "
-                "with say(), and usually offer_choices() so the player can answer.")
-            self.director.request_tick("the player started a conversation", force=True)
+            handled = self._emit(NpcTalked(who, pretty, room.index, room.name))
+            if not handled:
+                self.dialogue.push("narrator", f"{pretty} turns to you.")
         elif kind == "foe":
             f = target[1]
             if not f.dead and self.player.dist_to(f) < f.reach + 10:
@@ -1003,9 +1325,7 @@ class Game:
                 self.player.kills += 1
                 self.beat_kills += 1
                 label = "Vexuragh" if f.kind == "dragon" else f"a {f.kind}"
-                self.director.remember(f"Kael KILLED {label} in {self.stage.room.name}.")
-                if f.kind == "dragon":
-                    self.director.request_tick("the dragon is slain", force=True)
+                self._emit(FoeKilled(f.kind, self.stage.current, label))
                 if self.pending == ("foe", f):
                     self.pending = None
 
@@ -1075,11 +1395,10 @@ class Game:
             self.dragon_room = None
             f = self.spawn_foe("dragon")
             f.x, f.y = IW - 60, FLOOR_TOP + 34
-        props = ", ".join(h.kind for h in room.hotspots)
-        self.director.remember(f"Kael entered {room.name} ({room.style}). Props: {props}.")
-        self.director.request_tick("the player entered a new place")
+        self._emit_room(room)
 
     def player_died(self):
+        died_in = self.stage.current
         self.deaths += 1
         self.sfx["die"].play()
         self.blood_pool(self.player.x, self.player.y)
@@ -1092,10 +1411,9 @@ class Game:
             self.player.x, self.player.y = IW - 30, FLOOR_TOP + 26
         self.player.stop()
         self.pending = None
-        self.director.remember(f"Ser Kael DIED (death #{self.deaths}) and dragged himself "
-                               "back. The story should acknowledge the cost.")
-        self.director.request_tick("the knight just died", force=True)
-        self.dialogue.push("narrator", "Kael wakes with dirt in his mouth. Dying is a habit he can't afford.")
+        self._emit(PlayerDied(self.deaths, died_in))
+        if self.stage.current != died_in:
+            self._emit_room(self.stage.room)
 
     # ------------------------------------------------------------ gore
 
@@ -1144,15 +1462,22 @@ class Game:
         o = self.objective or {}
         room = self.stage.room
         if self.beat < BEATS:
-            beat_txt = self.story["beats"][self.beat]
+            beat_txt = beat_text(self.story["beats"][self.beat])
             beat_lab = f"{self.beat + 1}/{BEATS}"
         else:
             beat_txt = "PAYOFF PHASE: " + self.story["payoff"]
             beat_lab = "payoff"
-        prog = {"slay": f"{self.beat_kills}/{o.get('value')}",
-                "search": f"{self.beat_searches}/{o.get('value')}",
-                "talk": f"spoken to: {', '.join(self.talked_this_beat) or 'no one'}",
-                }.get(o.get("kind"), "-")
+        spec = self.beat_spec()
+        if spec and spec.get("requires") and self.beat < BEATS:
+            missing = unmet(self.world, spec)
+            prog = ", ".join(missing) if missing else "ready"
+            obj_text = spec.get("objective") or beat_text(spec)
+        else:
+            prog = {"slay": f"{self.beat_kills}/{o.get('value')}",
+                    "search": f"{self.beat_searches}/{o.get('value')}",
+                    "talk": f"spoken to: {', '.join(self.talked_this_beat) or 'no one'}",
+                    }.get(o.get("kind"), "-")
+            obj_text = o.get("text")
         cast = []
         if self.princess_room == self.stage.current:
             cast.append("Maren")
@@ -1161,7 +1486,7 @@ class Game:
         inv = ", ".join(i.name for i in self.player.inventory) or "empty"
         self.snapshot_text = (
             f"Beat {beat_lab}: {beat_txt}\n"
-            f"Objective: {o.get('kind')} ({o.get('text')}), progress {prog}\n"
+            f"Objective: {o.get('kind')} ({obj_text}), progress {prog}\n"
             f"Location: {room.name} ({room.style}), props: "
             f"{', '.join(h.kind for h in room.hotspots)}\n"
             f"Present: {', '.join(cast) or 'Kael alone'}. Foes here: "
@@ -1172,6 +1497,8 @@ class Game:
             f"Inventory: {inv}\n"
             f"Bond with Maren: {self.bond}\n"
             f"Rooms unlocked: {self.stage.unlocked}/{len(self.stage.rooms)}")
+        self._refresh_facts()
+        self._note_gen()
 
     # ================================================================ drawing
 
@@ -1360,7 +1687,7 @@ class Game:
         sel = self.selected_item if (self.selected_item is not None
                                      and self.selected_item < len(self.player.inventory)) else None
         self.bar.draw(s, self.player, beat_lab,
-                      self.objective["text"] if self.objective else "",
+                      self.hud_text(),
                       self.director.status, sel, self.hover_label)
         self.dialogue.draw(s)
         self.choices.draw(s)
@@ -1401,7 +1728,7 @@ class Game:
                 mark, col = "NOW", (216, 168, 50)
             else:
                 mark, col = "...", (80, 86, 110)
-            text = beat if i <= self.beat else "(not yet revealed)"
+            text = beat_text(beat) if i <= self.beat else "(not yet revealed)"
             s.blit(self.fonts.text(mark, col), (20, y))
             for line in wrap(self.fonts.small, f"{i + 1}. {text}", IW - 78)[:2]:
                 s.blit(self.fonts.text(line, col), (52, y))

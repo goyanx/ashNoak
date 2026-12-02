@@ -19,6 +19,12 @@ from .spritekit import anim_duration, facing_from_delta, frame_index, walk_frame
 class Item:
     name: str
     desc: str
+    item_id: str = ""
+
+    def __post_init__(self):
+        if not self.item_id:
+            from .state import slug
+            self.item_id = slug(self.name)
 
 
 class Actor:
@@ -223,11 +229,13 @@ class Player(Actor):
         self.kills = 0
 
     def has_item(self, name):
-        return any(i.name.lower() == name.lower() for i in self.inventory)
+        key = str(name).lower()
+        return any(i.name.lower() == key or i.item_id.lower() == key for i in self.inventory)
 
     def remove_item(self, name):
+        key = str(name).lower()
         for i in list(self.inventory):
-            if i.name.lower() == name.lower():
+            if i.name.lower() == key or i.item_id.lower() == key:
                 self.inventory.remove(i)
                 return True
         return False

@@ -27,7 +27,7 @@ A playable 90s-style side-scroller where the *story is not authored — it is di
 **Goals**
 - G1. A complete, runnable game loop: menu → story select → play → payoff ending.
 - G2. LLM-generated stories (≥3) populated asynchronously in the background; the game is never blocked waiting on the model.
-- G3. Periodic LLM "director ticks" (configurable interval, default 60 s) that inject dialogue and world actions via a tool-calling agent loop.
+- G3. An event-driven director. The engine owns flags, inventory, dialogue nodes, and beat gates. Player deeds (enter, search, take, use, talk, choice, kill, death) hit a synchronous event bus; local NPCs answer on that same frame. The director is summoned by those events — bursts coalesce, urgent deeds flush immediately — and a slow idle timer is optional and off by default. The model narrates, reveals, and offers choices. It does not skip a beat whose requirements are still open.
 - G4. All-original retro pixel art: animated spritesheets for the three leads plus enemies, and themed parallax backgrounds — everything pixelated.
 - G5. Offline TTS voicing of dialogue (Windows SAPI via `pyttsx3`), with distinct voice parameters per character.
 - G6. Fully offline: no cloud calls; Ollama runs locally.
@@ -83,21 +83,28 @@ Every story is a JSON outline:
 
 A purpose-built lightweight agent loop (`agent/framework.py`) — perceive → reason → act with typed tools, in the style of a minimal ReAct loop. It is small, dependency-free, and inspectable, which beats dragging a heavyweight orchestration dependency into a 60 FPS game.
 
-- **Agent**: system prompt (persona: "Game Director"), rolling memory of the last N events, tool registry.
-- **Perceive**: each tick receives a compact world snapshot — beat index/objective, HP, positions, kills, recent player deeds, recent dialogue.
+The engine, not the model, owns the story's truth:
+
+- `game/events.py` — a synchronous `EventBus`. Gameplay emits typed events (`EnteredRoom`, `Searched`, `ItemGiven`, `ItemTaken`, `ItemUsed`, `NpcTalked`, `DialogueNodeReached`, `ChoicePicked`, `FoeKilled`, `PlayerDied`, `BeatAdvanced`, `FlagSet`). Subscribers run in order before the frame continues, which is how an NPC can answer in the same instant the player acts.
+- `game/state.py` — `WorldState`: flags, counters, canonical inventory (`item_id`, name, description), per-NPC memory, hotspot state, visited rooms, used items, reached dialogue nodes, and a `state_version` that increments on every mutation. It serializes into the quicksave and still loads saves written before the world block existed.
+- `game/story_rules.py` — each beat is `{text, objective, requires, on_complete, hints}` (a plain sentence still loads). `requires` is a fixed vocabulary: `flag:`, `has_item:`, `taken:`, `used:item@target`, `dialogue:`, `killed>=n`, `searched>=n`, `visited:`, `npc_talked:`. `on_complete` may `unlock_room`, `give_item:`, `set_flag:`, or `spawn:`. `advance_beat` does nothing while a requirement is open, and says what is left.
+- `game/reactions.py` — data-driven local lines and dialogue nodes for Maren, Vexuragh, room entry, and kills. A reached node emits `DialogueNodeReached` so a beat can gate on that exact exchange. Item uses with no local rule still fall through to `ItemGrace`.
+
+- **Agent**: system prompt (persona: the model narrates and offers choices; the engine advances beats), rolling memory of the last N events, plus a durable fact sheet so the 48-line log cannot forget a flag or an item id.
+- **Perceive**: each wake receives the fact sheet, the scene snapshot, and the event batch that woke it.
 - **Act**: model must reply with a JSON list of tool calls. Registered tools:
 
 | Tool | Effect |
 |---|---|
 | `say(speaker, text)` | Queue dialogue (typewriter box + TTS) |
 | `spawn(kind, count)` | Spawn enemies: `raider`, `wolf`, `cultist` |
-| `set_objective(kind, value, text)` | Set beat objective: `kill_count`, `reach_marker`, `survive` |
-| `advance_beat()` | Force the story to the next beat |
+| `set_objective(kind, value, text)` | Hint only, when the beat already has authored requirements |
+| `advance_beat()` | Advance only if the current beat's `requires` are already true |
 | `dragon(action)` | `appear`, `leave`, `attack`, `land` |
 | `heal(target, amount)` | Restore HP (mercy or story reasons) |
 | `narrate(text)` | On-screen narrator caption |
 
-- **Cadence**: a timer thread fires every `director_interval_seconds` (default **60**, configurable) and also on high-value events (beat completed, player near death, boss engaged) with a 15 s debounce. LLM calls run off the main thread; results land in a thread-safe queue drained by the game loop. **The render loop never blocks on the model.**
+- **Cadence**: the director does not poll. Events land on a priority queue. A short debounce (default 600 ms, `director_debounce_seconds`) coalesces a burst into one model call; a dialogue choice, item use, beat advance, or death flushes immediately. `director_idle_ambient_seconds` (default **0**) is an optional low-priority idle fallback — leave it at 0 so a quiet room does not spend a call. Every request is stamped `(room, beat, state_version)`. When the reply returns, `say`, `narrate`, `offer_choices`, `spawn_encounter`, and the other scene-local tools are dropped if the room or beat has moved on. LLM calls run off the main thread; results land in a thread-safe queue drained by the game loop. **The render loop never blocks on the model.** Memory and the generation stamp are locked.
 - Malformed model output → tolerant JSON repair, else the tick is skipped silently.
 
 ## 7. Gameplay
@@ -153,7 +160,7 @@ main.py
 └─ assets/generate_assets.py
 ```
 
-Threading contract: game thread owns all game state; agent threads communicate **only** via queues (`director_out`, `story_out`, `tts_in`).
+Threading contract: game thread owns all game state; agent threads communicate **only** via queues (`director_out`, `story_out`, `tts_in`). The play layer is `game/engine.py`, `game/rooms.py`, and `game/actors.py`. Story truth is `game/events.py` (bus), `game/state.py` (durable world), `game/story_rules.py` (beat gates), and `game/reactions.py` (same-frame NPC lines). `agent/director.py` narrates from that bus; it does not own the beats.
 
 ## 12. Milestones
 
@@ -169,7 +176,7 @@ Threading contract: game thread owns all game state; agent threads communicate *
 |---|---|
 | Preferred model not pulled / Ollama down | Fallback chain: configured model → any installed chat model → canned stories; game never blocks |
 | Small models emit broken JSON | `format: json` + schema-in-prompt + tolerant repair + skip-on-fail |
-| LLM latency > tick interval | Ticks are fire-and-forget; overlapping ticks are coalesced |
+| LLM latency | Calls are fire-and-forget and coalesced. A late reply is dropped when the room or beat has already changed |
 | TTS blocking the loop | Dedicated speech thread + queue |
 | Model output tone drift | `content_directive` is re-sent every call; user-tunable |
 

@@ -133,14 +133,23 @@ class ChoicePanel:
         self.fonts = fonts
         self.prompt = ""
         self.options = []
+        self.ids = []
         self.open = False
         self.hover = -1
+        self.last_id = None
 
-    def set(self, prompt, options):
-        self.prompt = prompt[:120]
-        self.options = [str(o)[:70] for o in options[:4]]
+    def set(self, prompt, options, ids=None):
+        self.prompt = str(prompt)[:120]
+        self.options = [str(o)[:70] for o in list(options)[:4]]
+        if ids:
+            self.ids = [None if i is None else str(i) for i in list(ids)[:len(self.options)]]
+        else:
+            self.ids = [None] * len(self.options)
+        while len(self.ids) < len(self.options):
+            self.ids.append(None)
         self.open = bool(self.options)
         self.hover = -1
+        self.last_id = None
 
     def rects(self):
         y0 = 58
@@ -159,6 +168,7 @@ class ChoicePanel:
                 self.hover = i
                 if click:
                     self.open = False
+                    self.last_id = self.ids[i] if i < len(self.ids) else None
                     return self.options[i]
         return None
 

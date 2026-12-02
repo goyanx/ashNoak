@@ -22,6 +22,8 @@ DEFAULTS = {
         "model": "openai/gpt-4o-mini",
     },
     "director_interval_seconds": 60,
+    "director_idle_ambient_seconds": 0,
+    "director_debounce_seconds": 0.6,
     "story_count": 3,
     "story_timeout_seconds": 240,
     "content_directive": "",

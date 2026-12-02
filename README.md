@@ -5,11 +5,12 @@
 A 90s-style **pixel point-and-click adventure** where a **local LLM is the
 game master**. Darkside Detective looks, Quest for Glory play (adventure +
 stats + fights), Gabriel Knight mood. Stories are generated in the background
-on Brandon Sanderson's promise → progress → payoff structure. The
-Director answers just after a story opens, about once a minute after
-that (configurable), and immediately after anything important you do —
-with dialogue, choices, items, skill checks and trouble. Dialogue is
-voiced with offline TTS. Adults only. See [PRD.md](PRD.md).
+on Brandon Sanderson's promise → progress → payoff structure. The engine
+owns the beats: flags, inventory, and dialogue nodes decide when the story
+moves, and Maren answers on the same frame you speak. The Director narrates
+and offers choices when a deed wakes it — not on a polling clock, and not
+by skipping a gate that is still shut. Dialogue is voiced with offline TTS.
+Adults only. See [PRD.md](PRD.md).
 
 ## Requirements
 
@@ -69,11 +70,14 @@ Pixel art is generated on first launch (`assets/generate_assets.py`).
 > choose*. Uncensored models will produce uncensored content; swap the model or
 > soften the directive if that is not what you want.
 >
-> **Performance note:** story generation and each game-master "tick" are real
-> LLM calls that run on a background thread (they never block rendering). On
-> modest hardware expect ~30–60s per response; tune `director_interval_seconds`
-> and `story_timeout_seconds` in `config.json` to taste. Nothing ever calls the
-> cloud — it is 100% local.
+> **Performance note:** story generation and each director call are real
+> LLM calls on a background thread (they never block rendering). The
+> director wakes when you act, not on a clock. Ordinary deeds in the same
+> moment share one call (`director_debounce_seconds`, default 0.6). Set
+> `director_idle_ambient_seconds` above 0 only if you want a line while
+> nothing is happening. On modest hardware expect ~30–60s per response.
+> Tune `story_timeout_seconds` in `config.json` to taste. With
+> `llm.provider` set to `ollama`, nothing calls the cloud.
 
 ## Controls
 
@@ -124,11 +128,16 @@ call the director makes is echoed there live. Built-in commands:
 1. **Story select** — three outlines forge in the background; pick one
    (its *promise* shows on the selected card). `[SCRIBE'S RESERVE]` marks a
    built-in fallback used when the LLM was unavailable or too slow.
-2. **Five beats across six rooms** — each beat gates the next room behind an
-   objective (talk / search / slay / story). Everything you click is reported
-   to the Director, and important deeds (conversations, item uses, choices,
-   deaths) make it respond immediately — with dialogue, choice menus, items,
-   skill checks (VIG/WIT/PRE + d6) or an ambush.
+2. **Five beats across six rooms** — each beat is a gate, not a timer.
+   Talking to someone, reaching a dialogue node, taking or using an item,
+   searching a prop, winning a fight, or walking into a room can open the
+   next door. The HUD shows the beat's real objective and what is still
+   missing. Maren and Vexuragh answer locally the instant you speak, use
+   an item, enter, or kill; the Director follows when the model is ready,
+   with the durable facts of the run in front of it (the rolling event log
+   is allowed to forget). A burst of deeds is one call. A choice, an item
+   use, or a beat change is not left waiting on a debounce, and a reply
+   from the room you already left is not played there.
 3. **Payoff** — the lair opens; the dragon is a boss, an ally, or a tragedy,
    per the story's `dragon_role`. The promise gets paid. Epilogue card.
 
@@ -245,8 +254,10 @@ the side-view walk.
 | `ollama.model` | preferred local model; falls back to any installed chat model |
 | `openrouter.model` | OpenRouter model id (default `openai/gpt-4o-mini`, cheap and reliable at structured JSON) |
 | `openrouter.base_url` | API root (default `https://openrouter.ai/api/v1`) |
-| `director_interval_seconds` | director tick cadence (default 60) |
-| `director_memory_limit` | events the director remembers between ticks (default 48) |
+| `director_interval_seconds` | kept for compatibility; the director no longer polls on it |
+| `director_debounce_seconds` | how long a burst of ordinary deeds waits so one call sees all of them (default 0.6) |
+| `director_idle_ambient_seconds` | optional idle director call. Default 0, so a quiet room does not spend a call |
+| `director_memory_limit` | events the director remembers between calls (default 48). Flags, items, and dialogue nodes also live in the durable fact sheet |
 | `trace_log` | write `logs/session_*.jsonl` session traces (default true) |
 | `story_count` | outlines forged at boot (min 3) |
 | `content_directive` | narrative tone instructions sent with every LLM call — edit to taste; the shipped default is gritty adult dark-fantasy |
@@ -260,7 +271,10 @@ OpenRouter. They cover thinking-model output (`<think>` blocks and the
 separate thinking channel), `tool_calls` / `actions` / `function`
 wrappers, flat arguments, empty `say` / `narrate` lines, empty replies,
 the one low-temperature retry, sheet layouts, stride timing, romance and
-combat sheets, and background/prop override placement.
+combat sheets, background/prop override placement, the event bus and
+world-state save/load, beat gates (including a refused `advance_beat`),
+same-frame NPC reactions, and the coalescing director with stale-reply
+filtering.
 
 ```
 pip install -r requirements.txt

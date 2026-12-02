@@ -7,6 +7,8 @@ game is playable even with no LLM at all.
 import copy
 import threading
 
+from game.story_rules import as_beat, beat_text, effects_valid, conditions_valid
+
 from .framework import extract_json
 from .trace import TRACE
 
@@ -20,11 +22,44 @@ FALLBACK_STORIES = [
         "theme": "forest",
         "promise": "Ser Kael will learn who really burned Greyhollow — and make them answer for it.",
         "beats": [
-            "Maren hires Kael under a false name to cross the Thornwood.",
-            "Raider ambushes grow too organized to be chance; someone is herding them.",
-            "A dying cultist recognizes Maren and laughs with his last breath.",
-            "Maren confesses: she paid Vexuragh to burn Greyhollow to hide her father's crime.",
-            "Vexuragh comes to collect the other half of the payment: Maren herself.",
+            {
+                "text": "Maren hires Kael under a false name to cross the Thornwood.",
+                "objective": "Hear Maren name the road and take the hire.",
+                "requires": ["npc_talked:princess", "dialogue:ash_hire"],
+                "on_complete": ["unlock_room", "set_flag:ash_hired"],
+                "hints": "Talk to Maren until the hire is spoken.",
+            },
+            {
+                "text": "Raider ambushes grow too organized to be chance; someone is herding them.",
+                "objective": "Search the bones and cut down the herders.",
+                "requires": ["flag:ash_hired", "flag:searched_r1_bones", "flag:killed_during_beat_1"],
+                "on_complete": ["unlock_room", "set_flag:ash_ambush", "spawn:cultist"],
+                "hints": "In the next room, search the bones and win a fight.",
+            },
+            {
+                "text": "A dying cultist recognizes Maren and laughs with his last breath.",
+                "objective": "Kill the one who knows her face.",
+                "requires": ["flag:ash_ambush", "dialogue:ash_cultist_laugh"],
+                "on_complete": ["unlock_room", "set_flag:ash_recognized", "give_item:blood_coin"],
+                "hints": "Kill the cultist. He will not die quietly.",
+            },
+            {
+                "text": "Maren confesses: she paid Vexuragh to burn Greyhollow to hide her father's crime.",
+                "objective": "Make Maren answer for the blood coin.",
+                "requires": ["flag:ash_recognized", "has_item:blood_coin", "dialogue:ash_confess"],
+                "on_complete": ["unlock_room", "set_flag:ash_confessed"],
+                "hints": "Talk to Maren while you still carry the coin.",
+            },
+            {
+                "text": "Vexuragh comes to collect the other half of the payment: Maren herself.",
+                "objective": "Enter the battlements and face the collection.",
+                "requires": ["flag:ash_confessed", "visited:4", "dialogue:ash_dragon_due"],
+                "on_complete": ["unlock_room", "set_flag:ash_collection"],
+                "hints": "Go to the far exterior. The dragon is already owed.",
+            },
+        ],
+        "items": [
+            {"id": "blood_coin", "name": "Blood Coin", "desc": "A coin from a dead man's teeth. It paid for a burning."},
         ],
         "payoff": "Kael's vengeance is standing beside him. He chooses who burns: the dragon, the princess, or the vow itself.",
         "dragon_role": "villain",
@@ -40,11 +75,44 @@ FALLBACK_STORIES = [
         "theme": "castle",
         "promise": "Someone in Castle Vael is lying about the succession, and blood will out.",
         "beats": [
-            "Kael is summoned to defend Princess Maren from 'assassins' in her own keep.",
-            "The assassins are palace guards — men Kael trained, now dead by his hand.",
-            "Vexuragh lands on the throne tower and speaks: the old king's soul is in the dragon.",
-            "Maren poisoned her father; the court mage bound his soul to the beast before it fled.",
-            "Maren offers Kael the kingdom to finish the dragon and the truth with it.",
+            {
+                "text": "Kael is summoned to defend Princess Maren from 'assassins' in her own keep.",
+                "objective": "Take Maren's summons at the gate.",
+                "requires": ["npc_talked:princess", "dialogue:crown_summons"],
+                "on_complete": ["unlock_room", "set_flag:crown_sworn"],
+                "hints": "Talk to Maren.",
+            },
+            {
+                "text": "The assassins are palace guards — men Kael trained, now dead by his hand.",
+                "objective": "Search the chest and kill the men you trained.",
+                "requires": ["flag:crown_sworn", "flag:searched_r1_chest", "flag:killed_during_beat_1"],
+                "on_complete": ["unlock_room", "set_flag:crown_blood", "give_item:guard_seal"],
+                "hints": "Search the hall chest, then win the fight.",
+            },
+            {
+                "text": "Vexuragh lands on the throne tower and speaks: the old king's soul is in the dragon.",
+                "objective": "Enter the undercroft and hear the dragon.",
+                "requires": ["flag:crown_blood", "visited:2", "dialogue:crown_heir"],
+                "on_complete": ["unlock_room", "set_flag:crown_heir"],
+                "hints": "Go down. Vexuragh is waiting to speak.",
+            },
+            {
+                "text": "Maren poisoned her father; the court mage bound his soul to the beast before it fled.",
+                "objective": "Confront Maren with the guard's seal.",
+                "requires": ["flag:crown_heir", "has_item:guard_seal", "dialogue:crown_poison"],
+                "on_complete": ["unlock_room", "set_flag:crown_poison_known"],
+                "hints": "Talk to Maren while you carry the seal.",
+            },
+            {
+                "text": "Maren offers Kael the kingdom to finish the dragon and the truth with it.",
+                "objective": "Hear the offer on the battlements.",
+                "requires": ["flag:crown_poison_known", "visited:4", "dialogue:crown_offer"],
+                "on_complete": ["unlock_room", "set_flag:crown_offer"],
+                "hints": "Reach the battlements and talk to Maren there.",
+            },
+        ],
+        "items": [
+            {"id": "guard_seal", "name": "Guard Seal", "desc": "A palace seal taken off a man Kael trained."},
         ],
         "payoff": "Regicide or dragonslaying — the same sword stroke cannot be both loyal and just.",
         "dragon_role": "tragic",
@@ -60,11 +128,45 @@ FALLBACK_STORIES = [
         "theme": "volcano",
         "promise": "Maren went into Mount Karrach willingly. Getting her out will cost Kael his certainties.",
         "beats": [
-            "Vexuragh, wounded and furious, offers Kael a truce: the cult stole her last egg too.",
-            "Cultists throw themselves on Kael's sword smiling; the mountain is chanting.",
-            "Maren is found unchained and radiant — she is the volunteer, not the victim.",
-            "The cult means to hatch the egg inside a living crown-bearer to bind a new god.",
-            "The eruption begins; Kael can carry the egg or the princess up, not both.",
+            {
+                "text": "Vexuragh, wounded and furious, offers Kael a truce: the cult stole her last egg too.",
+                "objective": "Hear the dragon's truce and answer it.",
+                "requires": ["npc_talked:dragon", "dialogue:ember_truce"],
+                "on_complete": ["unlock_room", "set_flag:ember_truce", "give_item:scale_shard"],
+                "hints": "The dragon is in the ash. Talk to Vexuragh.",
+            },
+            {
+                "text": "Cultists throw themselves on Kael's sword smiling; the mountain is chanting.",
+                "objective": "Search the chanting room and kill two cultists.",
+                "requires": ["flag:ember_truce", "flag:searched_during_beat_1", "killed>=2"],
+                "on_complete": ["unlock_room", "set_flag:ember_chant", "spawn:cultist"],
+                "hints": "Search the place, then drop two of them.",
+            },
+            {
+                "text": "Maren is found unchained and radiant — she is the volunteer, not the victim.",
+                "objective": "Find Maren in the ossuary and hear her choice.",
+                "requires": ["flag:ember_chant", "visited:2", "dialogue:ember_volunteer"],
+                "on_complete": ["unlock_room", "set_flag:ember_volunteer"],
+                "hints": "Enter the ossuary and talk to Maren.",
+            },
+            {
+                "text": "The cult means to hatch the egg inside a living crown-bearer to bind a new god.",
+                "objective": "Use the scale shard on the shrine altar.",
+                "requires": ["flag:ember_volunteer", "used:scale_shard@r3_altar", "dialogue:ember_rite"],
+                "on_complete": ["unlock_room", "set_flag:ember_rite", "give_item:ember_egg"],
+                "hints": "Use the scale shard on the altar.",
+            },
+            {
+                "text": "The eruption begins; Kael can carry the egg or the princess up, not both.",
+                "objective": "On the rim, with the egg, choose who you carry.",
+                "requires": ["flag:ember_rite", "has_item:ember_egg", "visited:4", "dialogue:ember_last"],
+                "on_complete": ["unlock_room", "set_flag:ember_choice"],
+                "hints": "Reach the caldera rim and talk to Maren.",
+            },
+        ],
+        "items": [
+            {"id": "scale_shard", "name": "Scale Shard", "desc": "A shard of Vexuragh. It remembers the egg."},
+            {"id": "ember_egg", "name": "Ember Egg", "desc": "The last egg. Warm enough to be a god."},
         ],
         "payoff": "The promise breaks honestly: Kael saves what chooses to be saved, and the dragon repays her debt in fire.",
         "dragon_role": "ally",
@@ -89,6 +191,16 @@ Design ONE story outline using Brandon Sanderson's structure:
 - PROGRESS: exactly 5 escalating beats that visibly move toward the answer.
 - PAYOFF: an ending that pays the promise, ideally with a twist that recontextualizes it.
 
+Each beat is an object. `requires` and `on_complete` use ONLY this vocabulary
+(anything else is rejected and the engine substitutes its own gates):
+- requires: flag:<name> | has_item:<item_id> | taken:<item_id> |
+  used:<item_id>@<target_id> | dialogue:<node_id> | killed>=<n> |
+  searched>=<n> | visited:<room index 0-5> | npc_talked:princess | npc_talked:dragon
+- on_complete: unlock_room | give_item:<item_id> | set_flag:<name> |
+  spawn:raider | spawn:wolf | spawn:cultist | spawn:dragon
+Ids are lowercase snake_case. Gate each beat on a real deed. Later beats must
+require a flag set by the previous beat's on_complete. List named items in `items`.
+
 Reply with ONLY this JSON object:
 {{
   "title": "short evocative title",
@@ -97,13 +209,17 @@ Reply with ONLY this JSON object:
   "dragon_role": "villain" | "ally" | "tragic",
   "promise": "one or two sentences",
   "payoff": "one or two sentences",
-  "beats": ["beat 1", "beat 2", "beat 3", "beat 4", "beat 5"],
+  "items": [{{"id": "snake_id", "name": "Short Name", "desc": "one line"}}],
+  "beats": [
+    {{"text": "one sentence", "objective": "what the player must do",
+      "requires": ["npc_talked:princess"], "on_complete": ["unlock_room", "set_flag:met"],
+      "hints": "short hint"}}
+  ],
   "opening_lines": [{{"speaker": "narrator|knight|princess|dragon", "text": "..."}}, ... 3 lines]
 }}
 
-BE TERSE. Every beat is ONE sentence under 22 words, no "beat N:" prefixes.
-Promise, payoff and each opening line under 30 words. The whole reply must
-stay under 300 words of content — punchy, not padded.
+BE TERSE. Every beat text is ONE sentence under 22 words, no "beat N:" prefixes.
+Promise, payoff and each opening line under 30 words.
 {variety}"""
 
 
@@ -120,13 +236,28 @@ def _valid_story(d):
         s["theme"] = d.get("theme") if d.get("theme") in THEMES else THEMES[hash(s["title"]) % 3]
         s["promise"] = str(d["promise"]).strip()
         beats, stray_payoff = [], None
-        for b in d.get("beats", []):
-            b = re.sub(r"^\s*beat\s*\d+\s*[:.-]\s*", "", str(b).strip(), flags=re.I)
+        for raw in d.get("beats", []):
+            if isinstance(raw, dict):
+                text = str(raw.get("text") or raw.get("objective") or "").strip()
+                text = re.sub(r"^\s*beat\s*\d+\s*[:.-]\s*", "", text, flags=re.I)
+                m = re.match(r"^\s*payoff\s*[:.-]\s*(.+)", text, flags=re.I | re.S)
+                if m:
+                    stray_payoff = m.group(1).strip()
+                    continue
+                if not text:
+                    continue
+                spec = as_beat(dict(raw, text=text), len(beats))
+                # as_beat already substitutes defaults when the vocabulary is wrong.
+                if not conditions_valid(raw.get("requires")) or not effects_valid(raw.get("on_complete")):
+                    spec["hints"] = spec.get("hints") or "engine gates; model conditions were rejected"
+                beats.append(spec)
+                continue
+            b = re.sub(r"^\s*beat\s*\d+\s*[:.-]\s*", "", str(raw).strip(), flags=re.I)
             m = re.match(r"^\s*payoff\s*[:.-]\s*(.+)", b, flags=re.I | re.S)
             if m:  # some models smuggle the payoff into the beat list
                 stray_payoff = m.group(1).strip()
             elif b:
-                beats.append(b)
+                beats.append(as_beat(b, len(beats)))
         if len(beats) < 3:
             return None
         s["beats"] = (beats + beats)[:5]
@@ -141,6 +272,17 @@ def _valid_story(d):
                 lines.append({"speaker": sp if sp in SPEAKERS else "narrator",
                               "text": str(ln["text"]).strip()[:220]})
         s["opening_lines"] = lines[:4] or [{"speaker": "narrator", "text": s["promise"]}]
+        items = []
+        for raw in d.get("items") or []:
+            if not isinstance(raw, dict):
+                continue
+            item_id = re.sub(r"[^a-z0-9]+", "_", str(raw.get("id") or raw.get("name") or "").lower()).strip("_")
+            name = str(raw.get("name") or item_id).strip()[:24]
+            if item_id and name:
+                items.append({"id": item_id[:32], "name": name, "desc": str(raw.get("desc") or "")[:90]})
+        s["items"] = items
+        # Stringify is for logs. Play code reads the dict. Keep text reachable.
+        s["beat_text"] = [beat_text(b) for b in s["beats"]]
         return s
     except (KeyError, TypeError):
         return None
