@@ -71,7 +71,7 @@ KEY_HELP = [
     ("  ESC", "pause / resume"),
     ("  Q", "abandon the story (while paused)"),
     ("MYSTERY", ""),
-    ("  tapestry", "archive door: clear impression, two scars, casebook"),
+    ("  tapestry", "archive door: tapestry, two patches, seal book"),
 ]
 
 
@@ -892,6 +892,10 @@ class Game:
             self.fact_text += "\n" + self.tapestry.fact_addendum()
 
     def hud_text(self):
+        if self.tapestry:
+            mystery = self.tapestry.objective_line()
+            if mystery:
+                return mystery
         spec = self.beat_spec()
         if spec and spec.get("requires") and self.beat < BEATS:
             line = hud_objective(spec, self.world)
@@ -1723,9 +1727,12 @@ class Game:
         beat_lab = f"BEAT {min(self.beat + 1, BEATS)}/{BEATS}" if self.beat < BEATS else "PAYOFF"
         sel = self.selected_item if (self.selected_item is not None
                                      and self.selected_item < len(self.player.inventory)) else None
+        mystery = self.tapestry.objective_line() if self.tapestry else ""
         self.bar.draw(s, self.player, beat_lab,
-                      self.hud_text(),
+                      "" if mystery else self.hud_text(),
                       self.director.status, sel, self.hover_label)
+        if self.tapestry:
+            self.tapestry.draw_objective(s, self.fonts)
         self.dialogue.draw(s)
         self.choices.draw(s)
         if self.tapestry:

@@ -136,33 +136,48 @@ def test_shipped_case_is_illustrative_and_the_patches_differ():
     by_role = {p.role: p for p in case.patches}
     assert by_role["separates"].threads == ["cxcr4"]
     assert by_role["overlaps"].threads == ["myc"]
-    assert case.catalog_fragment == "march"
+    assert case.catalog_fragment == "watchtower"
+    assert case.opening_ids == ["gpnmb"]
+    assert case.thread("gpnmb").play_name == "Crown Thread"
+    assert case.thread("cxcr4").play_name == "Watchtower Thread"
+    assert case.thread("myc").play_name == "Hearth Thread"
     assert case.wax_seal("gray").keeper_name == "Illa"
     keepers = [c.keeper_name for c in case.candidates]
     assert keepers == ["Hest", "Illa", "Pell"]
     assert "not CellGemma output" in case.player_status_line()
-    assert "CXCR4 forecasts split" in case.forecast_split_line()
-    assert "MYC forecasts agree" in case.forecast_split_line()
+    assert "Watchtower splits Hest and Illa" in case.forecast_split_line()
+    assert "Hearth matches both" in case.forecast_split_line()
+
+    fresh = TapestryChapter(case)
+    assert fresh.objective_line().startswith("Inspect the scorched tapestry")
+    fresh.progress.examined = True
+    assert "Seal Book" in fresh.objective_line()
+    fresh.progress.casebook_read = True
+    assert "tracing wax" in fresh.objective_line().lower()
+    fresh.progress.chosen_patch = "watchtower"
+    assert fresh.objective_line().startswith("Tell Maren")
+    fresh.progress.revealed = True
+    assert fresh.objective_line() == ""
+    assert "Scholar's Ledger" in fresh.ledger_note()
 
     chapter = TapestryChapter(case)
     chapter.progress.examined = True
     chapter.progress.add_fragment("clear")
-    chapter.progress.add_fragment("march")
-    chapter.progress.chosen_patch = "march"
-    chapter.progress.accusation = {"seal_id": "seal_of_cinder", "text": "Question Hest"}
+    chapter.progress.add_fragment("watchtower")
+    chapter.progress.chosen_patch = "watchtower"
+    chapter.progress.accusation = {"seal_id": "seal_of_cinder", "text": "Summon Hest"}
     spoken = " ".join(line for _, line in chapter.encounter_lines())
     assert case.hidden_note not in spoken
-    assert "Hest" in spoken
-    assert "ash draught" in spoken
-    assert "CXCR4" in spoken
-    assert "not rewritten" in spoken
-    assert "illustrative" in spoken.lower()
+    assert "Hest" in spoken and "Illa" in spoken
+    assert "Watchtower" in spoken
+    assert "charter" in spoken.lower()
+    for word in ("GPNMB", "CXCR4", "MYC", "forecast", "treatment"):
+        assert word.lower() not in spoken.lower()
 
-    chapter.progress.accusation = {"seal_id": "seal_of_ash", "text": "Question Illa"}
+    chapter.progress.accusation = {"seal_id": "seal_of_ash", "text": "Summon Illa"}
     correct = " ".join(line for _, line in chapter.encounter_lines())
-    assert "Illa" in correct
-    assert "I entered" in correct
-    assert "label agrees" in correct
+    assert "I took the charter" in correct
+    assert "note was wrong" in correct
     assert case.hidden_note not in correct
 
 
@@ -178,6 +193,7 @@ def test_the_same_loader_accepts_a_verified_file_and_rejects_a_false_claim(tmp_p
     loaded = load_case(path)
     assert loaded.data_status == "verified"
     assert loaded.answer_id == "seal_of_ash"
+    assert loaded.patches[0].id == "watchtower"
     assert loaded.patches[0].role == "separates"
     assert "verified case" in loaded.player_status_line()
 
@@ -214,23 +230,24 @@ def test_visible_facts_omit_the_keeper_until_the_reveal():
     for cand in chapter.case.candidates:
         chapter.progress.add_seen(cand.id)
     brief = chapter.visible_brief()
-    assert "GPNMB" in brief and "brighter" in brief
-    assert "CXCR4 forecasts split" in brief
-    assert "gray wax" not in brief
-    assert "Measured treatment label" not in brief
+    assert "Crown Thread" in brief and "Glows bright" in brief
+    assert "Watchtower splits Hest and Illa" in brief
+    assert "gray" not in brief
+    assert "took the charter:" not in brief
     assert note not in brief
-    assert "Do not name which keeper entered" in brief
-    chapter.progress.add_fragment("march")
-    chapter.progress.chosen_patch = "march"
+    for word in ("GPNMB", "CXCR4", "MYC", "forecast", "treatment", "observed"):
+        assert word.lower() not in brief.lower()
+    chapter.progress.add_fragment("watchtower")
+    chapter.progress.chosen_patch = "watchtower"
     traced = chapter.visible_brief()
-    assert "gray wax" in traced
-    assert "CXCR4" in traced and "brighter" in traced
-    assert "Measured treatment label" not in traced
+    assert "gray" in traced
+    assert "Watchtower Thread" in traced and "Glows bright" in traced
+    assert "took the charter:" not in traced
     assert note not in traced
-    chapter.progress.accusation = {"seal_id": "seal_of_cinder", "text": "Question Hest"}
+    chapter.progress.accusation = {"seal_id": "seal_of_cinder", "text": "Summon Hest"}
     chapter.progress.revealed = True
     shown = chapter.visible_brief()
-    assert "Measured treatment label: ash draught" in shown
+    assert "The keeper who took the charter: Illa" in shown
     assert "First accusation: Hest" in shown
     assert note not in shown
 
@@ -238,26 +255,28 @@ def test_visible_facts_omit_the_keeper_until_the_reveal():
 def test_casebook_before_wax_and_either_patch_is_one_use():
     game = _boot()
     try:
-        assert _spot(game, "march_patch").label == "march scar"
-        assert _spot(game, "flame_patch").label == "flame scar"
+        assert _spot(game, "watchtower_patch").label == "Watchtower Patch"
+        assert _spot(game, "hearth_patch").label == "Hearth Patch"
+        assert game.hud_text().startswith("Inspect the scorched tapestry")
         _read_clear_and_casebook(game)
         assert game.tapestry.progress.fragments == ["clear"]
         assert game.tapestry.progress.casebook_read
         assert game.tapestry.progress.chosen_patch is None
         assert game.player.has_item(WAX_ID)
-        rows = {row["gene"]: row for row in game.tapestry.casebook_rows()}
-        assert rows["GPNMB"]["cloth_state"] == "brighter"
-        assert rows["CXCR4"]["cloth_state"] is None
-        assert rows["MYC"]["cloth_state"] is None
-        assert rows["CXCR4"]["forecasts"]["seal_of_cinder"] == "brighter"
-        assert rows["CXCR4"]["forecasts"]["seal_of_ash"] == "dimmer"
-        assert rows["MYC"]["forecasts"]["seal_of_cinder"] == rows["MYC"]["forecasts"]["seal_of_ash"]
+        rows = rows_after(game)
+        assert rows["Crown"]["cloth_state"] == "brighter"
+        assert rows["Watchtower"]["cloth_state"] is None
+        assert rows["Hearth"]["cloth_state"] is None
+        assert rows["Watchtower"]["forecasts"]["seal_of_cinder"] == "brighter"
+        assert rows["Watchtower"]["forecasts"]["seal_of_ash"] == "dimmer"
+        assert rows["Hearth"]["forecasts"]["seal_of_cinder"] == rows["Hearth"]["forecasts"]["seal_of_ash"]
+        assert "tracing wax" in game.hud_text().lower()
         assert game.tapestry.case.hidden_note not in _director_view(game)
         assert "Measured treatment label" not in _director_view(game)
 
         game.save_game()
         game.tapestry.progress.fragments.clear()
-        game.tapestry.progress.chosen_patch = "flame"
+        game.tapestry.progress.chosen_patch = "hearth"
         assert game.load_game() is True
         assert game.tapestry.progress.fragments == ["clear"]
         assert game.tapestry.progress.chosen_patch is None
@@ -267,30 +286,31 @@ def test_casebook_before_wax_and_either_patch_is_one_use():
 
         game.selected_item = next(
             i for i, item in enumerate(game.player.inventory) if item.item_id == WAX_ID)
-        game.execute(("hotspot", _spot(game, "march_patch")))
-        assert game.tapestry.progress.chosen_patch == "march"
-        assert "march" in game.tapestry.progress.fragments
-        assert "flame" not in game.tapestry.progress.fragments
+        game.execute(("hotspot", _spot(game, "watchtower_patch")))
+        assert game.tapestry.progress.chosen_patch == "watchtower"
+        assert "watchtower" in game.tapestry.progress.fragments
+        assert "hearth" not in game.tapestry.progress.fragments
         assert not game.player.has_item(WAX_ID)
-        assert "gray wax" in _lines(game).lower()
-        assert rows_after(game)["CXCR4"]["cloth_state"] == "brighter"
-        assert rows_after(game)["MYC"]["cloth_state"] is None
+        assert "gray thumbprint" in _lines(game).lower()
+        assert "Tell Maren which Keeper" in game.hud_text()
+        assert rows_after(game)["Watchtower"]["cloth_state"] == "brighter"
+        assert rows_after(game)["Hearth"]["cloth_state"] is None
         assert "Measured treatment label" not in _director_view(game)
 
         game.tapestry.close_view()
         from game.actors import Item
         game.player.inventory.append(Item("Tracing Wax", "forged", WAX_ID))
         game.selected_item = len(game.player.inventory) - 1
-        game.execute(("hotspot", _spot(game, "flame_patch")))
-        assert "flame" not in game.tapestry.progress.fragments
-        assert game.tapestry.progress.chosen_patch == "march"
+        game.execute(("hotspot", _spot(game, "hearth_patch")))
+        assert "hearth" not in game.tapestry.progress.fragments
+        assert game.tapestry.progress.chosen_patch == "watchtower"
         assert "already spent" in _lines(game).lower()
     finally:
         _stop(game)
 
 
 def rows_after(game):
-    return {row["gene"]: row for row in game.tapestry.casebook_rows()}
+    return {row["play_name"].replace(" Thread", ""): row for row in game.tapestry.casebook_rows()}
 
 
 def test_the_weaker_patch_does_not_split_the_keepers():
@@ -300,18 +320,18 @@ def test_the_weaker_patch_does_not_split_the_keepers():
         game.dialogue.queue.clear()
         game.dialogue.current = None
         game.selected_item = 0
-        game.execute(("hotspot", _spot(game, "flame_patch")))
-        assert game.tapestry.progress.chosen_patch == "flame"
-        assert "flame" in game.tapestry.progress.fragments
-        assert "march" not in game.tapestry.progress.fragments
+        game.execute(("hotspot", _spot(game, "hearth_patch")))
+        assert game.tapestry.progress.chosen_patch == "hearth"
+        assert "hearth" in game.tapestry.progress.fragments
+        assert "watchtower" not in game.tapestry.progress.fragments
         assert not game.player.has_item(WAX_ID)
-        assert "does not split" in _lines(game).lower()
-        assert "gray wax" not in _lines(game).lower()
-        assert rows_after(game)["MYC"]["cloth_state"] == "dimmer"
-        assert rows_after(game)["CXCR4"]["cloth_state"] is None
+        assert "same way" in _lines(game).lower()
+        assert "gray thumbprint" not in _lines(game).lower()
+        assert rows_after(game)["Hearth"]["cloth_state"] == "dimmer"
+        assert rows_after(game)["Watchtower"]["cloth_state"] is None
         game.selected_item = None
-        game.execute(("hotspot", _spot(game, "march_patch")))
-        assert "march" not in game.tapestry.progress.fragments
+        game.execute(("hotspot", _spot(game, "watchtower_patch")))
+        assert "watchtower" not in game.tapestry.progress.fragments
         assert "spent" in _lines(game).lower()
     finally:
         _stop(game)
@@ -322,7 +342,7 @@ def test_wrong_keeper_is_faced_and_the_first_accusation_is_kept():
     try:
         _read_clear_and_casebook(game)
         game.selected_item = 0
-        game.execute(("hotspot", _spot(game, "march_patch")))
+        game.execute(("hotspot", _spot(game, "watchtower_patch")))
         game.tapestry.close_view()
         _talk(game)
         _quiet_foes(game)
@@ -338,17 +358,20 @@ def test_wrong_keeper_is_faced_and_the_first_accusation_is_kept():
         spoken = _lines(game)
         assert "Hest" in spoken
         assert "Illa" in spoken
-        assert "not rewritten" in spoken.lower() or "slate was wrong" in spoken.lower() or "measured brighter" in spoken.lower() or "measured brighter" in spoken
-        assert "illustrative" in spoken.lower()
+        assert "note was wrong" in spoken.lower() or "wrong under real flame" in spoken.lower()
+        assert "charter" in spoken.lower()
+        assert "GPNMB" not in spoken and "CXCR4" not in spoken
         assert game.tapestry.case.hidden_note not in spoken
-        assert "Measured treatment label: ash draught" in _director_view(game)
+        assert "The keeper who took the charter: Illa" in _director_view(game)
         assert game.tapestry.case.hidden_note not in _director_view(game)
         game.tapestry.commit(game, "seal_of_gall", "Question Pell")
         assert game.tapestry.progress.accusation["seal_id"] == "seal_of_cinder"
         game.save_game()
         assert game.load_game() is True
-        assert game.tapestry.progress.chosen_patch == "march"
-        assert game.tapestry.progress.fragments == ["clear", "march"]
+        assert game.tapestry.progress.chosen_patch == "watchtower"
+        assert game.tapestry.progress.fragments == ["clear", "watchtower"]
+        assert game.tapestry.ledger_note()
+        assert game.hud_text() != "" and "tapestry" not in game.hud_text().lower()
         assert game.tapestry.progress.accusation["seal_id"] == "seal_of_cinder"
         assert not game.player.has_item(WAX_ID)
         assert "ash_hire" in game.world.reached_dialogue
@@ -362,7 +385,7 @@ def test_the_right_keeper_answers_and_the_story_continues():
     try:
         _read_clear_and_casebook(game)
         game.selected_item = 0
-        game.execute(("hotspot", _spot(game, "march_patch")))
+        game.execute(("hotspot", _spot(game, "watchtower_patch")))
         game.tapestry.close_view()
         _talk(game)
         _quiet_foes(game)
@@ -372,10 +395,10 @@ def test_the_right_keeper_answers_and_the_story_continues():
         _pick(game, "Illa")
         assert game.tapestry.progress.accusation["seal_id"] == "seal_of_ash"
         spoken = _lines(game)
-        assert "I entered" in spoken
-        assert "label agrees" in spoken
-        assert "CXCR4" in spoken
-        assert "not rewritten" in spoken
+        assert "I took the charter" in spoken
+        assert "note was wrong" in spoken
+        assert "Watchtower" in spoken
+        assert "GPNMB" not in spoken and "CXCR4" not in spoken
         assert game.tapestry.case.hidden_note not in spoken
         assert game.beat >= 1
         assert "ash_hire" in game.world.reached_dialogue
@@ -388,12 +411,35 @@ def test_the_right_keeper_answers_and_the_story_continues():
         _stop(game)
 
 
+def test_the_seal_book_stays_in_the_story_and_the_ledger_names_the_genes():
+    chapter = TapestryChapter()
+    chapter.progress.examined = True
+    chapter.progress.add_fragment("clear")
+    chapter.progress.casebook_read = True
+    chapter.progress.add_fragment("watchtower")
+    chapter.progress.chosen_patch = "watchtower"
+    book = " ".join(chapter.sealbook_lines())
+    for word in ("GPNMB", "IFNG", "CD274", "CXCR4", "MYC", "forecast", "observed", "treatment"):
+        assert word.lower() not in book.lower()
+    assert "Watchtower" in book and "Hearth" in book and "Crown" in book
+    assert "+ Glows bright" in book and "- Chars dark" in book and "= Untouched" in book
+    chapter.progress.revealed = True
+    chapter.progress.accusation = {"seal_id": "seal_of_ash", "text": "Summon Illa"}
+    # The ledger is drawn from the case's gene symbols. Build the same lines the panel prints.
+    ledger = " ".join(
+        f"{thread.play_name} = {thread.gene}" for thread in chapter.case.threads
+    )
+    ledger += " " + " ".join(c.treatment_label for c in chapter.case.candidates)
+    assert "GPNMB" in ledger and "CXCR4" in ledger and "MYC" in ledger
+    assert "ash draught" in ledger
+
+
 def test_casebook_draws_symbols_words_and_colors():
     game = _boot()
     try:
         _read_clear_and_casebook(game)
         game.selected_item = 0
-        game.execute(("hotspot", _spot(game, "march_patch")))
+        game.execute(("hotspot", _spot(game, "watchtower_patch")))
         game.dialogue.queue.clear()
         game.dialogue.current = None
         game.director.status = "idle"

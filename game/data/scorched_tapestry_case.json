@@ -39,11 +39,11 @@
     "context": "A tutorial frame inspired by the public description of CellGemma scoring candidate treatments, including a GPNMB CAR T sensitization screen in thyroid cancer cells. This file does not reproduce that screen."
   },
   "threads": [
-    {"id": "gpnmb", "gene": "GPNMB", "name": "gold moth", "mark": "sun"},
-    {"id": "ifng", "gene": "IFNG", "name": "iron bell", "mark": "bell"},
-    {"id": "cd274", "gene": "CD274", "name": "shield thread", "mark": "shield"},
-    {"id": "cxcr4", "gene": "CXCR4", "name": "march thread", "mark": "arrow"},
-    {"id": "myc", "gene": "MYC", "name": "cinder name", "mark": "flame"}
+    {"id": "gpnmb", "gene": "GPNMB", "name": "gold moth", "play_name": "Crown Thread", "mark": "crown"},
+    {"id": "ifng", "gene": "IFNG", "name": "iron bell", "play_name": "Bell Thread", "mark": "bell"},
+    {"id": "cd274", "gene": "CD274", "name": "shield thread", "play_name": "Shield Thread", "mark": "shield"},
+    {"id": "cxcr4", "gene": "CXCR4", "name": "march thread", "play_name": "Watchtower Thread", "mark": "tower"},
+    {"id": "myc", "gene": "MYC", "name": "cinder name", "play_name": "Hearth Thread", "mark": "hearth"}
   ],
   "candidates": [
     {
@@ -77,28 +77,28 @@
   "observation": {
     "measured": {"gpnmb": 1.2, "ifng": -0.9, "cd274": 0.08, "cxcr4": 0.7, "myc": -0.8},
     "fragments": {
-      "clear": ["gpnmb", "ifng", "cd274"],
-      "march": ["cxcr4"],
-      "flame": ["myc"]
+      "clear": ["gpnmb"],
+      "watchtower": ["cxcr4"],
+      "hearth": ["myc"]
     },
     "patches": [
       {
-        "id": "march",
-        "name": "march patch",
-        "label": "march scar",
+        "id": "watchtower",
+        "name": "Watchtower Patch",
+        "label": "Watchtower Patch",
         "threads": ["cxcr4"],
         "role": "separates"
       },
       {
-        "id": "flame",
-        "name": "flame patch",
-        "label": "flame scar",
+        "id": "hearth",
+        "name": "Hearth Patch",
+        "label": "Hearth Patch",
         "threads": ["myc"],
         "role": "overlaps"
       }
     ],
     "catalog_mark": {
-      "fragment": "march",
+      "fragment": "watchtower",
       "wax": "gray"
     }
   },
