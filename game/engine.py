@@ -71,7 +71,7 @@ KEY_HELP = [
     ("  ESC", "pause / resume"),
     ("  Q", "abandon the story (while paused)"),
     ("MYSTERY", ""),
-    ("  tapestry", "optional, in the first room: cloth, satchel, table"),
+    ("  tapestry", "archive door: clear impression, two scars, casebook"),
 ]
 
 

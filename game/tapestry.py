@@ -53,7 +53,19 @@ class Candidate:
     item_name: str
     treatment_label: str
     wax: str
+    keeper_id: str
+    keeper_name: str
+    keeper_title: str
     predicted: dict
+
+
+@dataclass
+class Patch:
+    id: str
+    name: str
+    label: str
+    threads: list
+    role: str
 
 
 @dataclass
@@ -157,8 +169,11 @@ class TapestryCase:
             raise CaseError("observation.measured must use exactly the case threads")
 
         fragments = observation.get("fragments")
-        if not isinstance(fragments, dict) or not fragments.get("opening"):
-            raise CaseError("observation.fragments.opening is required")
+        if not isinstance(fragments, dict):
+            raise CaseError("observation.fragments must be its own object")
+        clear_ids = fragments.get("clear") or fragments.get("opening")
+        if not clear_ids:
+            raise CaseError("observation.fragments.clear (or opening) is required")
         self.fragments = {}
         for name, ids in fragments.items():
             if not isinstance(ids, list) or not ids:
@@ -168,8 +183,8 @@ class TapestryCase:
             if unknown:
                 raise CaseError(f"fragment {name} names unknown threads: {unknown}")
             self.fragments[str(name)] = cleaned
-        self.opening_ids = list(self.fragments["opening"])
-        self.hem_ids = list(self.fragments.get("hem") or [])
+        self.opening_ids = [str(i) for i in clear_ids]
+        self.clear_id = "clear" if "clear" in self.fragments else "opening"
 
         mark = observation.get("catalog_mark") or {}
         if mark and not isinstance(mark, dict):
@@ -188,12 +203,18 @@ class TapestryCase:
                 raise CaseError(f"{entry.get('id')} predicted must use exactly the case threads")
             values = {tid: _number(predicted[tid], f"{entry['id']}.predicted.{tid}")
                       for tid in self.thread_ids}
+            keeper = entry.get("keeper") or {}
+            if keeper and not isinstance(keeper, dict):
+                raise CaseError(f"{entry.get('id')} keeper must be an object")
             candidates.append(Candidate(
                 id=str(entry["id"]),
                 seal_name=str(entry.get("seal_name") or entry["id"]),
                 item_name=str(entry.get("item_name") or entry.get("seal_name") or entry["id"]),
                 treatment_label=str(entry.get("treatment_label") or entry["id"]),
                 wax=str(entry.get("wax") or ""),
+                keeper_id=str(keeper.get("id") or ""),
+                keeper_name=str(keeper.get("name") or ""),
+                keeper_title=str(keeper.get("title") or ""),
                 predicted=values,
             ))
         if len(candidates) != 3:
@@ -236,6 +257,11 @@ class TapestryCase:
             if len(matched) > 1:
                 raise CaseError("catalog wax must match at most one seal")
 
+        self.patches = self._read_patches(observation, candidates)
+        plausible = [c for c in candidates if self.matches(c.id, self.opening_ids)]
+        if len(plausible) < 2:
+            raise CaseError("the clear impression must leave at least two seals plausible")
+
     def _check_provenance(self):
         illustrative = self.data_status == "illustrative_tutorial"
         if illustrative:
@@ -256,6 +282,54 @@ class TapestryCase:
     @property
     def illustrative(self):
         return self.data_status == "illustrative_tutorial"
+
+    def _read_patches(self, observation, candidates):
+        raw_patches = observation.get("patches")
+        if not isinstance(raw_patches, list) or len(raw_patches) != 2:
+            raise CaseError("observation.patches must list the two damaged impressions")
+        patches = []
+        for entry in raw_patches:
+            if not isinstance(entry, dict) or not entry.get("id"):
+                raise CaseError("each patch needs an id")
+            threads = [str(i) for i in (entry.get("threads") or [])]
+            if not threads:
+                raise CaseError(f"patch {entry.get('id')} needs threads")
+            unknown = [i for i in threads if i not in self.thread_ids]
+            if unknown:
+                raise CaseError(f"patch {entry.get('id')} names unknown threads: {unknown}")
+            role = str(entry.get("role") or "")
+            if role not in ("separates", "overlaps"):
+                raise CaseError(f"patch {entry.get('id')} role must be separates or overlaps")
+            splits = self._forecasts_split(threads, candidates)
+            if role == "separates" and not splits:
+                raise CaseError(
+                    f"patch {entry.get('id')} is marked separates, but the plausible "
+                    "forecasts do not split there")
+            if role == "overlaps" and splits:
+                raise CaseError(
+                    f"patch {entry.get('id')} is marked overlaps, but the plausible "
+                    "forecasts split there")
+            patches.append(Patch(
+                id=str(entry["id"]),
+                name=str(entry.get("name") or entry["id"]),
+                label=str(entry.get("label") or entry.get("name") or entry["id"]),
+                threads=threads,
+                role=role,
+            ))
+        if len({p.id for p in patches}) != 2:
+            raise CaseError("the two patches need different ids")
+        if self.catalog_fragment and self.catalog_fragment not in (
+                self.clear_id, *[p.id for p in patches]):
+            raise CaseError("catalog_mark.fragment must be the clear impression or a patch")
+        return patches
+
+    def _forecasts_split(self, thread_ids, candidates):
+        """True when seals that match the clear impression forecast different directions."""
+        plausible = [c for c in candidates if self.matches(c.id, self.opening_ids)]
+        signatures = set()
+        for cand in plausible:
+            signatures.add(tuple(self.translate(cand.predicted[tid]) for tid in thread_ids))
+        return len(signatures) > 1
 
     def translate(self, value):
         """The one rule for every predicted value and every measured value."""
@@ -283,6 +357,23 @@ class TapestryCase:
         for cand in self.candidates:
             if key in (cand.id, cand.item_name):
                 return cand
+        return None
+
+    def forecast_split_line(self):
+        """What the casebook itself shows: which scars the forecasts split."""
+        parts = []
+        for patch in self.patches:
+            gene = self.thread(patch.threads[0]).gene
+            if patch.role == "separates":
+                parts.append(f"{gene} forecasts split")
+            else:
+                parts.append(f"{gene} forecasts agree")
+        return ". ".join(parts) + "."
+
+    def patch(self, patch_id):
+        for patch in self.patches:
+            if patch.id == patch_id:
+                return patch
         return None
 
     def wax_seal(self, wax):
@@ -336,7 +427,9 @@ class Progress:
         self.examined = False
         self.fragments = []
         self.seen_seals = []
-        self.seals_taken = False
+        self.casebook_read = False
+        self.wax_taken = False
+        self.chosen_patch = None
         self.accusation = None
         self.revealed = False
 
@@ -353,7 +446,9 @@ class Progress:
             "examined": bool(self.examined),
             "fragments": list(self.fragments),
             "seen_seals": list(self.seen_seals),
-            "seals_taken": bool(self.seals_taken),
+            "casebook_read": bool(self.casebook_read),
+            "wax_taken": bool(self.wax_taken),
+            "chosen_patch": self.chosen_patch,
             "accusation": dict(self.accusation) if self.accusation else None,
             "revealed": bool(self.revealed),
         }
@@ -365,7 +460,10 @@ class Progress:
         self.examined = bool(data.get("examined"))
         self.fragments = [str(n) for n in (data.get("fragments") or [])]
         self.seen_seals = [str(n) for n in (data.get("seen_seals") or [])]
-        self.seals_taken = bool(data.get("seals_taken"))
+        self.casebook_read = bool(data.get("casebook_read"))
+        self.wax_taken = bool(data.get("wax_taken"))
+        chosen = data.get("chosen_patch")
+        self.chosen_patch = str(chosen) if chosen else None
         accusation = data.get("accusation")
         if isinstance(accusation, dict) and accusation.get("seal_id"):
             self.accusation = {
@@ -378,33 +476,37 @@ class Progress:
             self.revealed = bool(data.get("revealed"))
 
 
+WAX_ID = "tracing_wax"
+WAX_NAME = "Tracing Wax"
+
+
 def _cloth_image():
-    surf = pygame.Surface((18, 42), pygame.SRCALPHA)
+    surf = pygame.Surface((22, 44), pygame.SRCALPHA)
     surf.fill((96, 30, 26))
-    pygame.draw.rect(surf, (128, 100, 64), (0, 0, 18, 3))
-    pygame.draw.rect(surf, STATE_COLOR["brighter"], (3, 8, 12, 2))
-    pygame.draw.rect(surf, STATE_COLOR["dimmer"], (3, 14, 12, 2))
-    pygame.draw.rect(surf, STATE_COLOR["unchanged"], (3, 20, 12, 2))
-    pygame.draw.rect(surf, (18, 10, 8), (6, 26, 7, 8))
+    pygame.draw.rect(surf, (128, 100, 64), (0, 0, 22, 3))
+    pygame.draw.rect(surf, STATE_COLOR["brighter"], (3, 8, 16, 2))
+    pygame.draw.rect(surf, STATE_COLOR["dimmer"], (3, 12, 16, 2))
+    pygame.draw.rect(surf, STATE_COLOR["unchanged"], (3, 16, 16, 2))
+    pygame.draw.rect(surf, (24, 14, 12), (3, 26, 7, 8))
+    pygame.draw.rect(surf, (40, 18, 12), (12, 28, 7, 8))
     return surf
 
 
-def _satchel_image():
-    surf = pygame.Surface((16, 14), pygame.SRCALPHA)
-    surf.fill((104, 68, 38))
-    pygame.draw.rect(surf, (64, 40, 24), (6, 1, 4, 4))
-    pygame.draw.rect(surf, (48, 28, 18), (2, 8, 12, 2))
+def _patch_image(color):
+    surf = pygame.Surface((14, 12), pygame.SRCALPHA)
+    surf.fill((48, 22, 18))
+    pygame.draw.rect(surf, color, (3, 4, 8, 3))
+    pygame.draw.rect(surf, (20, 12, 10), (2, 8, 10, 2))
     return surf
 
 
-def _table_image():
-    surf = pygame.Surface((34, 16), pygame.SRCALPHA)
-    pygame.draw.rect(surf, (116, 80, 48), (0, 4, 34, 8))
-    pygame.draw.rect(surf, (72, 48, 30), (2, 12, 3, 4))
-    pygame.draw.rect(surf, (72, 48, 30), (29, 12, 3, 4))
-    pygame.draw.rect(surf, (180, 48, 40), (6, 6, 4, 4))
-    pygame.draw.rect(surf, (160, 160, 154), (15, 6, 4, 4))
-    pygame.draw.rect(surf, (64, 140, 72), (24, 6, 4, 4))
+def _casebook_image():
+    surf = pygame.Surface((28, 18), pygame.SRCALPHA)
+    pygame.draw.rect(surf, (92, 48, 36), (2, 2, 24, 14))
+    pygame.draw.rect(surf, (140, 96, 58), (4, 4, 20, 10))
+    pygame.draw.rect(surf, (180, 48, 40), (6, 6, 3, 3))
+    pygame.draw.rect(surf, (160, 160, 154), (12, 6, 3, 3))
+    pygame.draw.rect(surf, (64, 140, 72), (18, 6, 3, 3))
     return surf
 
 
@@ -439,11 +541,15 @@ class TapestryChapter:
         from .rooms import Hotspot
 
         room = game.stage.rooms[0]
-        specs = (
-            ("tapestry", "scorched tapestry", _cloth_image(), 128, 214),
-            ("satchel", "scorched satchel", _satchel_image(), 148, 250),
-            ("table", "alchemist's table", _table_image(), 150, 292),
-        )
+        specs = [
+            ("tapestry", "scorched tapestry", _cloth_image(), 126, 200),
+        ]
+        colors = ((90, 70, 48), (120, 56, 32))
+        feet = (146, 148)
+        prefer = (236, 262)
+        for patch, color, foot, x in zip(self.case.patches, colors, feet, prefer):
+            specs.append((f"{patch.id}_patch", patch.label, _patch_image(color), foot, x))
+        specs.append(("casebook", "keeper casebook", _casebook_image(), 150, 300))
         for kind, label, image, feet, prefer in specs:
             if any(spot.kind == kind for spot in room.hotspots):
                 spot = next(s for s in room.hotspots if s.kind == kind)
@@ -459,8 +565,8 @@ class TapestryChapter:
         if getattr(game, "dialogue", None) is not None:
             game.dialogue.push(
                 "narrator",
-                "A scorched tapestry hangs in this room, with a satchel and a folding "
-                "table beside it. A small mystery, if you want one. The road does not require it.",
+                "The archive door is scored. A tapestry beside it took a seal in the night. "
+                "Maren needs the keeper named. The casebook and two scorched patches are here.",
             )
 
     def to_dict(self):
@@ -476,47 +582,52 @@ class TapestryChapter:
             return ""
         if hotspot.kind in self._spots:
             return hotspot.kind
-        return hotspot.kind if hotspot.kind in ("tapestry", "satchel", "table") else ""
+        return hotspot.kind if hotspot.kind in (
+            "tapestry", "march_patch", "flame_patch", "casebook") else ""
+
+    def _patch_for(self, kind):
+        if not kind or not str(kind).endswith("_patch"):
+            return None
+        return self.case.patch(str(kind)[: -len("_patch")])
 
     def examine(self, game, hotspot):
         kind = self._kind(hotspot)
+        patch = self._patch_for(kind)
         if kind == "tapestry":
             self._open_cloth(game)
             game.director.remember(
-                "Kael examined the scorched tapestry. Use only the visible tapestry "
-                "facts. Do not name which seal was pressed.")
+                "Kael examined the tapestry by the archive door. Use only the visible "
+                "tapestry facts. Do not name which keeper entered.")
             return True
-        if kind == "satchel":
-            game.dialogue.push(
-                "narrator",
-                "A traveling satchel, scorched along the seam. Search it.",
-            )
+        if patch is not None:
+            self._examine_patch(game, patch)
             return True
-        if kind == "table":
-            if self.progress.seals_taken:
+        if kind == "casebook":
+            if self.progress.casebook_read:
                 game.dialogue.push(
                     "narrator",
-                    "Arm one of the three seals and use it here. The slate shows that "
-                    "seal's predicted pattern, not the cloth.",
+                    "The casebook is open on the forecasts. Arm the tracing wax and "
+                    "press it into one damaged patch. There is only enough for one.",
                 )
             else:
                 game.dialogue.push(
                     "narrator",
-                    "A folding table. Wax, thread, and a slate meant for predictions. Search it.",
+                    "A keeper's casebook. Three seals, three forecasts. Search it.",
                 )
             return True
         return False
 
     def search(self, game, hotspot):
         kind = self._kind(hotspot)
+        patch = self._patch_for(kind)
         if kind == "tapestry":
             self._open_cloth(game)
             return True
-        if kind == "satchel":
-            self._find_hem(game)
+        if patch is not None:
+            self._examine_patch(game, patch)
             return True
-        if kind == "table":
-            self._search_table(game)
+        if kind == "casebook":
+            self._open_casebook(game)
             return True
         return False
 
@@ -530,108 +641,141 @@ class TapestryChapter:
 
     def _show_opening(self, game):
         self.progress.examined = True
-        self.progress.add_fragment("opening")
+        self.progress.add_fragment(self.case.clear_id)
         bits = []
         for tid in self.case.opening_ids:
             thread = self.case.thread(tid)
             state = self.case.translate(self.case.observed[tid])
-            bits.append(f"{thread.gene}, the {thread.name}, marked {thread.mark}: {STATE_WORD[state]}.")
+            bits.append(f"{thread.gene}, the {thread.name}: {STATE_WORD[state]}.")
+        scars = " and ".join(p.label for p in self.case.patches)
         game.dialogue.push(
             "narrator",
-            "The scorched cloth still holds three threads. " + " ".join(bits) +
-            " Two of the three seals predict this same opening. The third does not. "
-            "Search the satchel for whatever else survived. Use each seal on the "
-            "alchemist's table to read its prediction. Then tell Maren which seal you trust.",
+            "One impression on the tapestry is still clear. " + " ".join(bits) +
+            " Two of the three keepers' forecasts match it. The third does not. "
+            f"The {scars} are scorched flat. The casebook holds the forecasts, and "
+            "only enough tracing wax for one scar. Maren needs the keeper you would question.",
         )
 
-    def _find_hem(self, game):
-        if not self.progress.examined:
+    def _examine_patch(self, game, patch):
+        if patch.id in self.progress.fragments:
+            self._describe_observation(game, patch)
+            return
+        if self.progress.chosen_patch:
+            other = self.case.patch(self.progress.chosen_patch)
+            name = other.label if other else "the other scar"
             game.dialogue.push(
                 "narrator",
-                "A scrap is sewn into the lining. It will mean more once you have read the tapestry.",
-            )
-            return
-        if "hem" in self.progress.fragments:
-            game.dialogue.push("narrator", "The satchel is empty. You already have the hem.")
-            return
-        self.progress.add_fragment("hem")
-        bits = []
-        for tid in self.case.hem_ids:
-            thread = self.case.thread(tid)
-            state = self.case.translate(self.case.observed[tid])
-            bits.append(f"{thread.gene}, the {thread.name}, marked {thread.mark}: {STATE_WORD[state]}.")
-        wax = self.case.catalog_wax or "pale"
-        game.dialogue.push(
-            "narrator",
-            "The lining is another scrap of the same cloth. " + " ".join(bits) +
-            f" A {wax} wax thumbprint is burned into the hem. It is a catalog mark, not a dye.",
-        )
-        game.director.remember(
-            "Kael found a second tapestry scrap in the satchel. Use only the visible "
-            "tapestry facts. Do not name which seal was pressed.")
-
-    def _search_table(self, game):
-        if self.progress.seals_taken:
-            game.dialogue.push(
-                "narrator",
-                "The seals are already in your pack. Arm one and use it on the table.",
+                f"The tracing wax is spent on the {name}. This scar stays flat.",
             )
             return
         game.dialogue.push(
             "narrator",
-            "Three seals lie on the slate: red wax, gray wax, and green wax. "
-            "Arm one and use it here. The table shows what that seal was predicted "
-            "to do to the same threads. A prediction can disagree with the cloth.",
+            f"The {patch.label} is scorched flat. Arm the tracing wax and press it here "
+            "if this is the scar you want. There is only enough wax for one.",
         )
-        for cand in self.case.candidates:
+
+    def _open_casebook(self, game):
+        self._mark_casebook_read()
+        if not self.progress.wax_taken:
             game._grant_item(
-                cand.id, cand.item_name, f"{cand.wax.capitalize()} wax seal." if cand.wax else "Wax seal.")
-        self.progress.seals_taken = True
+                WAX_ID, WAX_NAME, "One scrap. Lifts a single damaged impression.")
+            self.progress.wax_taken = True
+        keepers = ", ".join(
+            f"{c.keeper_name} {c.keeper_title} ({c.wax} wax, {c.seal_name})"
+            for c in self.case.candidates if c.keeper_name)
+        game.dialogue.push(
+            "narrator",
+            "The casebook forecasts what each keeper's seal would do to the same threads. "
+            + (keepers + ". " if keepers else "")
+            + "A forecast can disagree with the cloth. "
+            + ("The wax is already spent. " if self.progress.chosen_patch
+               else "Read them before you spend the wax. ")
+            + self.case.forecast_split_line(),
+        )
+        self.mode = "comparison"
+        game.director.remember(
+            "Kael opened the keeper casebook. Use only the visible tapestry facts. "
+            "Do not name which keeper entered the archive.")
+
+    def _mark_casebook_read(self):
+        self.progress.casebook_read = True
+        for cand in self.case.candidates:
+            self.progress.add_seen(cand.id)
 
     def use_item(self, game, item, hotspot):
         kind = self._kind(hotspot)
-        cand = self.case.by_item(item.item_id)
-        if kind in ("tapestry", "satchel") and cand is not None:
+        if item.item_id != WAX_ID and item.name != WAX_NAME:
+            if kind in ("tapestry", "casebook") or self._patch_for(kind):
+                game.dialogue.push(
+                    "narrator",
+                    "That does not lift an impression. The tracing wax does, and only once.",
+                )
+                return True
+            return False
+        game.item_grace.cancel()
+        patch = self._patch_for(kind)
+        if patch is None:
+            where = "a damaged patch" if kind != "tapestry" else "a scorched patch, not the clear impression"
             game.dialogue.push(
                 "narrator",
-                "The seal is read on the alchemist's table. The cloth is the measurement.",
+                f"The wax lifts {where}. The casebook is only the forecasts.",
             )
-            return True
-        if kind != "table":
-            return False
-        if cand is None:
-            game.dialogue.push("narrator", "The table only reads the three wax seals.")
             return True
         if not self.progress.examined:
             game.dialogue.push(
                 "narrator",
-                "Read the tapestry first. A prediction with no cloth is just a guess.",
+                "Read the clear impression before you spend the wax.",
             )
             return True
-        self.progress.add_seen(cand.id)
-        self.focus_seal = cand.id
-        self.mode = "comparison"
-        game.item_grace.cancel()
-        game.dialogue.push(
-            "narrator",
-            f"The table sets the {cand.seal_name} beside the threads you have found. "
-            f"Its prediction is the {cand.treatment_label}.",
-        )
-        from .events import ItemUsed
-        game._emit(ItemUsed(
-            item.item_id, item.name, hotspot.id or hotspot.kind, hotspot.kind, game.stage.current))
+        if self.progress.chosen_patch:
+            chosen = self.case.patch(self.progress.chosen_patch)
+            game.dialogue.push(
+                "narrator",
+                f"The scrap is already spent on the {chosen.label if chosen else 'other scar'}.",
+            )
+            return True
+        self._lift_patch(game, item, hotspot, patch)
         return True
 
+    def _lift_patch(self, game, item, hotspot, patch):
+        from .events import ItemTaken, ItemUsed
+        if game.player.remove_item(item.item_id):
+            game.bus.emit(ItemTaken(item.item_id, item.name))
+        self.progress.chosen_patch = patch.id
+        self.progress.add_fragment(patch.id)
+        self.mode = "comparison"
+        self._describe_observation(game, patch)
+        game.director.remember(
+            f"Kael spent the tracing wax on the {patch.label}. Use only the visible "
+            "tapestry facts. Do not name which keeper entered the archive.")
+        game._emit(ItemUsed(
+            item.item_id, item.name, hotspot.id or hotspot.kind, hotspot.kind, game.stage.current))
+
+    def _describe_observation(self, game, patch):
+        bits = []
+        for tid in patch.threads:
+            thread = self.case.thread(tid)
+            state = self.case.translate(self.case.observed[tid])
+            bits.append(f"{thread.gene}, the {thread.name}: {STATE_WORD[state]}.")
+        line = f"The {patch.label} lifts. " + " ".join(bits)
+        if self.case.catalog_fragment == patch.id and self.case.catalog_wax:
+            line += (
+                f" A {self.case.catalog_wax} wax thumbprint sits in the scar. "
+                "It is a keeper's catalog mark, not a dye."
+            )
+        if patch.role == "separates":
+            line += " The casebook forecasts do not agree on this thread."
+        else:
+            line += " The two plausible forecasts already agreed here. This scar does not split them."
+        game.dialogue.push("narrator", line)
+
     def use_on_npc(self, game, item, who):
-        if who != "princess":
+        if who != "princess" or item.item_id != WAX_ID:
             return False
-        cand = self.case.by_item(item.item_id)
-        if cand is None:
-            return False
-        if not self.progress.examined:
-            game.dialogue.push("narrator", "Read the tapestry before you name a seal.")
-            return True
-        self.commit(game, cand.id, cand.seal_name)
+        game.dialogue.push(
+            "princess",
+            "The wax lifts a scar. It does not name a keeper. Tell me who we question.",
+        )
         return True
 
     def offer(self, game):
@@ -640,10 +784,19 @@ class TapestryChapter:
             return False
         if game.choices.open:
             return False
-        game.dialogue.push("princess", "The cloth, then. Which seal did they press?")
-        options = [c.seal_name for c in self.case.candidates]
-        ids = [f"tapestry_accuse_{c.id}" for c in self.case.candidates]
-        game.choices.set("Which seal was pressed into the cloth?", options, ids=ids)
+        game.dialogue.push(
+            "princess",
+            "Someone pressed a keeper's seal into the archive door last night. "
+            "The tapestry beside it watched. Which keeper do we question?",
+        )
+        options = []
+        ids = []
+        for cand in self.case.candidates:
+            who = cand.keeper_name or cand.seal_name
+            title = f" {cand.keeper_title}" if cand.keeper_title else ""
+            options.append(f"Question {who}{title}.")
+            ids.append(f"tapestry_accuse_{cand.id}")
+        game.choices.set("Which keeper do we question?", options, ids=ids)
         game.dialogue_node = "tapestry_accusation"
         return True
 
@@ -672,16 +825,91 @@ class TapestryChapter:
         self.progress.accusation = {"seal_id": seal_id, "text": str(text or "")}
         self.progress.revealed = True
         self.mode = None
-        for paragraph in self.reveal_paragraphs():
-            game.dialogue.push("narrator", paragraph)
-        game.dialogue.push(
-            "princess",
-            "The road is still the road. Examine the tapestry if you want the ledger.",
-        )
+        for speaker, line in self.encounter_lines():
+            game.dialogue.push(speaker, line)
         game.director.remember(
-            "Kael accused a seal in the tapestry chapter. The engine has shown the "
-            "reveal. Speak only from the visible tapestry facts, which now include "
-            "the result. Do not invent a different culprit.")
+            "Kael accused a keeper. The engine has shown that keeper and the reveal. "
+            "Speak only from the visible tapestry facts, which now include the result. "
+            "Do not invent a different culprit.")
+
+    def encounter_lines(self):
+        """The keeper answers, and the evidence comes out in that meeting."""
+        accused = self.case.candidate(self.progress.accusation["seal_id"])
+        answer = self.case.candidate(self.case.answer_id)
+        who = accused.keeper_name or accused.seal_name
+        title = accused.keeper_title or "keeper"
+        lines = [(
+            "narrator",
+            f"Maren sends for {who} {title}. The {accused.seal_name} is theirs, "
+            f"{accused.wax} wax, and the casebook calls their forecast the {accused.treatment_label}.",
+        )]
+        lines.append((accused.keeper_id or "narrator", self._keeper_voice(accused, answer)))
+        for paragraph in self.reveal_paragraphs():
+            lines.append(("narrator", paragraph))
+        if accused.id == answer.id:
+            closing = (
+                f"Then we question {who}. The archive can spare the other two. "
+                "The ledger is on the tapestry if you want the plain account."
+            )
+        else:
+            real = answer.keeper_name or answer.seal_name
+            closing = (
+                f"{who} is not the seal on the door. The measurement names "
+                f"{real} {answer.keeper_title}. The road is still open. "
+                "The ledger is on the tapestry."
+            )
+        lines.append(("princess", closing))
+        return lines
+
+    def _keeper_voice(self, accused, answer):
+        seen_split = any(
+            p.role == "separates" and p.id in self.progress.fragments for p in self.case.patches)
+        seen_overlap = any(
+            p.role == "overlaps" and p.id in self.progress.fragments for p in self.case.patches)
+        mark_seen = (
+            self.case.catalog_fragment in self.progress.fragments and self.case.catalog_wax)
+        if accused.keeper_id == "hest":
+            line = "My red wax never touched that door. I keep the burnt ledgers, not the night watch."
+            if seen_split:
+                line += " " + self._split_fact() + " That is the cloth arguing with a forecast, not a confession from me."
+            if seen_overlap and not seen_split:
+                line += " You spent the wax on the flame scar. Cinder and ash both dim that thread. It names neither of us."
+            if mark_seen:
+                line += " And the thumbprint in that scar is gray. Mine is red."
+            return line
+        if accused.keeper_id == "illa":
+            line = "I entered. The archive does not lock against its own keeper, and last night I did not ask."
+            if seen_split:
+                line += " " + self._split_fact() + " The slate was wrong where it disagrees. I was not."
+            elif seen_overlap:
+                line += (
+                    " You lifted the flame scar. That thread dims for me and for Hest. "
+                    "It was never going to split us."
+                )
+            if mark_seen:
+                line += " The gray thumbprint is mine."
+            return line
+        line = (
+            "Green wax. Gall cabinets. The clear impression is brighter where my seal is dim, "
+            "and dim where mine is bright. I was in my own room."
+        )
+        if seen_split:
+            line += " " + self._split_fact()
+        return line
+
+    def _split_fact(self):
+        patch = next((p for p in self.case.patches if p.role == "separates"), None)
+        if patch is None:
+            return ""
+        tid = patch.threads[0]
+        gene = self.case.thread(tid).gene
+        observed = self.case.translate(self.case.observed[tid])
+        bits = []
+        for cand in self.case.candidates:
+            who = cand.keeper_name or cand.seal_name
+            predicted = self.case.translate(cand.predicted[tid])
+            bits.append(f"{who} forecast {predicted}")
+        return f"The {gene} thread measured {observed}. " + ", ".join(bits) + "."
 
     def reveal_paragraphs(self):
         accused_id = self.progress.accusation["seal_id"]
@@ -716,24 +944,31 @@ class TapestryChapter:
             evidence += " What weakened it: " + "; ".join(weakened) + "."
         else:
             evidence += " No thread direction weakened it."
+        missed = [p.label for p in self.case.patches if p.id not in self.progress.fragments]
         found_note = ""
-        missing = [name for name in ("opening", "hem") if name not in self.progress.fragments]
-        if missing:
-            found_note = " You had not found every scrap before you accused."
+        if missed:
+            found_note = " You left the " + " and ".join(missed) + " unlifted."
+        if self.progress.chosen_patch:
+            chosen = self.case.patch(self.progress.chosen_patch)
+            if chosen and chosen.role == "overlaps":
+                found_note += " The wax went to a scar the plausible forecasts already shared."
+            elif chosen and chosen.role == "separates":
+                found_note += " The wax went to the scar where those forecasts split."
 
         mark_seal = self.case.wax_seal(self.case.catalog_wax) if self.case.catalog_wax else None
         if mark_seal is None:
             mark_line = "This cloth has no wax catalog mark. The treatment label is the answer."
-        elif "hem" in self.progress.fragments:
+        elif self.case.catalog_fragment in self.progress.fragments:
+            who = mark_seal.keeper_name or mark_seal.seal_name
             mark_line = (
-                f"The hem's {self.case.catalog_wax} wax thumbprint matches the "
-                f"{mark_seal.seal_name}. That mark supports the {mark_seal.seal_name} "
-                "and weakens the other two."
+                f"The {self.case.catalog_wax} wax thumbprint matches {who}'s "
+                f"{mark_seal.seal_name}. That mark supports {who} and weakens the other keepers."
             )
         else:
+            who = mark_seal.keeper_name or mark_seal.seal_name
             mark_line = (
-                f"You had not searched the satchel. Its hem holds a {self.case.catalog_wax} "
-                f"wax thumbprint, the catalog mark that matches the {mark_seal.seal_name}."
+                f"You did not lift the scar that holds a {self.case.catalog_wax} wax "
+                f"thumbprint. That mark matches {who}'s seal."
             )
 
         diffs = self.case.disagreements(self.case.answer_id)
@@ -768,32 +1003,51 @@ class TapestryChapter:
         )
         return [verdict, evidence + found_note, f"{mark_line} {disagree}", closing]
 
-    def comparison_rows(self, seal_id):
-        """Rows the comparison view draws. Cloth cells stay blank until found."""
-        cand = self.case.candidate(seal_id)
-        found = set()
-        if "opening" in self.progress.fragments:
-            found.update(self.case.opening_ids)
-        if "hem" in self.progress.fragments:
-            found.update(self.case.hem_ids)
+    def _found_thread_ids(self):
+        found = []
+        if self.case.clear_id in self.progress.fragments or "opening" in self.progress.fragments:
+            found.extend(self.case.opening_ids)
+        for patch in self.case.patches:
+            if patch.id in self.progress.fragments:
+                found.extend(patch.threads)
+        return found
+
+    def casebook_rows(self):
+        """Forecasts for every seal. Cloth cells stay blank until that thread is visible."""
+        found = set(self._found_thread_ids())
         rows = []
         for thread in self.case.threads:
-            predicted = self.case.translate(cand.predicted[thread.id])
+            forecasts = {
+                cand.id: self.case.translate(cand.predicted[thread.id])
+                for cand in self.case.candidates
+            }
             if thread.id in found:
-                observed = self.case.translate(self.case.observed[thread.id])
-                cloth = STATE_WORD[observed]
+                cloth_state = self.case.translate(self.case.observed[thread.id])
+                cloth = STATE_WORD[cloth_state]
             else:
-                observed = None
-                cloth = "? not found"
+                cloth_state = None
+                cloth = "?"
             rows.append({
                 "gene": thread.gene,
-                "name": thread.name,
-                "mark": thread.mark,
+                "thread_id": thread.id,
                 "cloth": cloth,
-                "cloth_state": observed,
+                "cloth_state": cloth_state,
+                "forecasts": forecasts,
+            })
+        return rows
+
+    def comparison_rows(self, seal_id):
+        """One seal beside the cloth. Kept so a single forecast can still be read."""
+        rows = []
+        for row in self.casebook_rows():
+            predicted = row["forecasts"][seal_id]
+            rows.append({
+                "gene": row["gene"],
+                "cloth": row["cloth"] if row["cloth_state"] else "? not found",
+                "cloth_state": row["cloth_state"],
                 "seal": STATE_WORD[predicted],
                 "seal_state": predicted,
-                "differs": observed is not None and observed != predicted,
+                "differs": row["cloth_state"] is not None and row["cloth_state"] != predicted,
             })
         return rows
 
@@ -801,8 +1055,9 @@ class TapestryChapter:
         """Facts the Director and the console may see. No hidden answer before the reveal."""
         lines = [
             "TAPESTRY (optional chapter; visible facts only).",
-            "Do not name the seal that was pressed. The engine reveals that after "
-            "Kael accuses. Narrate only what is listed here.",
+            "Maren needs a keeper questioned about the archive door. "
+            "Do not name which keeper entered. The engine reveals that after Kael accuses. "
+            "Narrate only what is listed here.",
         ]
         if self.case.illustrative:
             lines.append(
@@ -811,63 +1066,61 @@ class TapestryChapter:
         else:
             lines.append("Case file: verified CellGemma predictions and matching measurements.")
         if not self.progress.examined:
-            lines.append("Kael has not examined the scorched tapestry.")
+            lines.append("Kael has not read the clear impression on the tapestry.")
             return self._guard(lines)
-        lines.append("Opening threads on the cloth: " + self._phrase(self.case.opening_ids))
-        lines.append("Kael was told that two seals match this opening and one does not.")
-        if "hem" in self.progress.fragments:
-            lines.append("Hem threads: " + self._phrase(self.case.hem_ids))
-            if self.case.catalog_wax:
-                lines.append(
-                    f"Hem catalog mark: a {self.case.catalog_wax} wax thumbprint. "
-                    "Do not say which seal that matches.")
+        lines.append("Clear impression: " + self._phrase(self.case.opening_ids))
+        lines.append("Kael was told that two forecasts match this impression and one does not.")
+        if self.progress.chosen_patch:
+            chosen = self.case.patch(self.progress.chosen_patch)
+            lines.append(
+                f"Tracing wax spent on the {chosen.label if chosen else self.progress.chosen_patch}.")
         else:
-            lines.append("The satchel's second scrap has not been found.")
-        if self.progress.seen_seals:
+            lines.append("Tracing wax not yet spent. Both damaged patches are still unread.")
+        for patch in self.case.patches:
+            if patch.id in self.progress.fragments:
+                lines.append(f"Observed {patch.label}: " + self._phrase(patch.threads))
+            else:
+                lines.append(f"{patch.label} not yet lifted.")
+        if (self.case.catalog_wax and self.case.catalog_fragment
+                and self.case.catalog_fragment in self.progress.fragments):
+            lines.append(
+                f"Catalog mark on that scar: a {self.case.catalog_wax} wax thumbprint. "
+                "Do not say which keeper it matches.")
+        if self.progress.casebook_read:
+            lines.append("Casebook forecasts already shown. " + self.case.forecast_split_line())
             for seal_id in self.progress.seen_seals:
                 cand = self.case.candidate(seal_id)
                 bits = []
                 for thread in self.case.threads:
                     state = self.case.translate(cand.predicted[thread.id])
                     bits.append(f"{thread.gene} {state}")
+                who = cand.keeper_name or cand.seal_name
                 lines.append(
-                    f"Kael has inspected the {cand.seal_name} prediction "
-                    f"(the table calls this candidate the {cand.treatment_label}): "
+                    f"Forecast for {who} ({cand.seal_name}, {cand.treatment_label}): "
                     + ", ".join(bits) + ".")
-                diffs = [
-                    d for d in self.case.disagreements(seal_id)
-                    if d.thread_id in self._found_ids()
-                ]
-                for diff in diffs:
-                    lines.append(
-                        f"On the threads Kael has found, {cand.seal_name} disagrees "
-                        f"with the cloth at {diff.gene}: prediction {diff.predicted}, "
-                        f"cloth {diff.observed}.")
+                for diff in self.case.disagreements(seal_id):
+                    if diff.thread_id in self._found_thread_ids():
+                        lines.append(
+                            f"On a thread Kael has seen, {cand.seal_name} disagrees with "
+                            f"the cloth at {diff.gene}: forecast {diff.predicted}, "
+                            f"cloth {diff.observed}.")
         else:
-            lines.append("No seal has been read on the table yet.")
+            lines.append("The casebook has not been opened.")
         if self.progress.revealed and self.progress.accusation:
             answer = self.case.candidate(self.case.answer_id)
             accused = self.case.candidate(self.progress.accusation["seal_id"])
             lines.append(
                 "Reveal already shown. "
-                f"First accusation: {accused.seal_name}. "
+                f"First accusation: {accused.keeper_name or accused.seal_name}. "
                 f"Measured treatment label: {answer.treatment_label} ({answer.seal_name}).")
         elif self.progress.accusation:
             accused = self.case.candidate(self.progress.accusation["seal_id"])
-            lines.append(f"Kael accused the {accused.seal_name}. The reveal has not been shown.")
+            lines.append(f"Kael accused {accused.keeper_name or accused.seal_name}. The reveal has not been shown.")
         else:
             lines.append("No accusation yet.")
         if self.mode == "ledger" and self.progress.revealed:
             lines.append("Kael is reading the tapestry ledger.")
         return self._guard(lines)
-
-    def _found_ids(self):
-        found = []
-        if "opening" in self.progress.fragments:
-            found.extend(self.case.opening_ids)
-        if "hem" in self.progress.fragments:
-            found.extend(self.case.hem_ids)
-        return found
 
     def _phrase(self, thread_ids):
         bits = []
@@ -895,7 +1148,7 @@ class TapestryChapter:
         self.mode = None
 
     def draw(self, surf, fonts):
-        if self.mode == "comparison" and self.focus_seal:
+        if self.mode == "comparison":
             self._draw_comparison(surf, fonts)
         elif self.mode == "ledger":
             self._draw_ledger(surf, fonts)
@@ -911,37 +1164,46 @@ class TapestryChapter:
         pygame.draw.rect(panel, color, (x, y + 1, 8, 8))
         panel.blit(fonts.text(STATE_WORD[state], STATE_TEXT[state]), (x + 10, y))
 
+    def _mark(self, panel, fonts, x, y, state):
+        """A color swatch and a one-character symbol. The legend carries the word."""
+        color = STATE_COLOR[state]
+        mark = {"brighter": "^", "dimmer": "v", "unchanged": "="}[state]
+        pygame.draw.rect(panel, color, (x, y + 1, 7, 7))
+        panel.blit(fonts.text(mark, STATE_TEXT[state]), (x + 9, y))
+
     def _draw_comparison(self, surf, fonts):
-        cand = self.case.candidate(self.focus_seal)
         panel = self._panel(surf, 148)
-        panel.blit(fonts.text("SCORCHED TAPESTRY", (216, 168, 50)), (6, 3))
-        panel.blit(fonts.text(
-            f"cloth vs {cand.seal_name} — {cand.treatment_label}", (220, 214, 190)), (6, 13))
-        self._chip(panel, fonts, 6, 24, "brighter")
-        self._chip(panel, fonts, 108, 24, "dimmer")
-        self._chip(panel, fonts, 200, 24, "unchanged")
+        panel.blit(fonts.text("CASEBOOK — keeper forecasts", (216, 168, 50)), (6, 2))
+        self._chip(panel, fonts, 6, 13, "brighter")
+        self._chip(panel, fonts, 108, 13, "dimmer")
+        self._chip(panel, fonts, 200, 13, "unchanged")
         banner = "ILLUSTRATIVE — not CellGemma, not a lab sheet" if self.case.illustrative \
             else "VERIFIED — CellGemma prediction and the measurement"
-        panel.blit(fonts.text(banner, (180, 150, 120)), (6, 36))
-        panel.blit(fonts.text("THREAD", (140, 148, 170)), (6, 47))
-        panel.blit(fonts.text("CLOTH", (140, 148, 170)), (52, 47))
-        panel.blit(fonts.text(cand.seal_name.split()[-1].upper(), (140, 148, 170)), (168, 47))
-        rows = self.comparison_rows(cand.id)
-        y = 60
-        for row in rows:
+        panel.blit(fonts.text(banner, (180, 150, 120)), (6, 26))
+        headers = [("CLOTH", 64), ("CINDER", 118), ("ASH", 176), ("GALL", 228)]
+        panel.blit(fonts.text("THREAD", (140, 148, 170)), (6, 38))
+        for label, x in headers:
+            panel.blit(fonts.text(label, (140, 148, 170)), (x, 38))
+        columns = [cand.id for cand in self.case.candidates]
+        col_x = {"cloth": 64}
+        for cand, (_, x) in zip(self.case.candidates, headers[1:]):
+            col_x[cand.id] = x
+        y = 50
+        for row in self.casebook_rows():
             panel.blit(fonts.text(row["gene"], (230, 226, 210)), (6, y))
             if row["cloth_state"]:
-                self._chip(panel, fonts, 52, y, row["cloth_state"])
+                self._mark(panel, fonts, col_x["cloth"], y, row["cloth_state"])
             else:
-                panel.blit(fonts.text(row["cloth"], UNKNOWN_TEXT), (52, y))
-            self._chip(panel, fonts, 168, y, row["seal_state"])
-            if row["differs"]:
-                panel.blit(fonts.text("differs", (230, 120, 90)), (258, y))
-            y += 13
-        foot = "E or click closes"
-        if self.case.catalog_wax and "hem" in self.progress.fragments:
-            foot = f"hem: {self.case.catalog_wax} wax mark    E or click closes"
-        panel.blit(fonts.text(foot, (160, 156, 140)), (6, 134))
+                panel.blit(fonts.text("?", UNKNOWN_TEXT), (col_x["cloth"], y))
+            for seal_id in columns:
+                self._mark(panel, fonts, col_x[seal_id], y, row["forecasts"][seal_id])
+            y += 12
+        panel.blit(fonts.text(self.case.forecast_split_line(), (200, 186, 160)), (6, 114))
+        foot = "cloth is measured. columns are forecasts. E closes"
+        if (self.case.catalog_wax and self.case.catalog_fragment
+                and self.case.catalog_fragment in self.progress.fragments):
+            foot = f"{self.case.catalog_wax} wax mark on the lifted scar. E closes"
+        panel.blit(fonts.text(foot, (160, 156, 140)), (6, 128))
         surf.blit(panel, (4, 4))
 
     def _draw_ledger(self, surf, fonts):
@@ -953,14 +1215,21 @@ class TapestryChapter:
             f"Rule: > {self.case.threshold:g} brighter, < -{self.case.threshold:g} dimmer, else unchanged",
         ), (
             (180, 186, 200),
-            "Each thread is one gene. Each seal is one treatment.",
+            "Threads are genes. Seals are keepers' forecasts.",
         )]
-        for thread in self.case.threads:
-            lines.append(((220, 216, 200), f"{thread.gene}  {thread.name}  ({thread.mark})"))
+        genes = ", ".join(thread.gene for thread in self.case.threads)
+        lines.append(((220, 216, 200), "Genes: " + genes))
         for cand in self.case.candidates:
+            who = cand.keeper_name or cand.seal_name
             tag = "  — measured label" if cand.id == self.case.answer_id else ""
             color = (236, 196, 120) if tag else (210, 210, 200)
-            lines.append((color, f"{cand.seal_name} = {cand.treatment_label}{tag}"))
+            lines.append((color, f"{who} {cand.seal_name} = {cand.treatment_label}{tag}"))
+        if self.progress.chosen_patch:
+            chosen = self.case.patch(self.progress.chosen_patch)
+            lines.append((
+                (200, 210, 180),
+                f"Wax spent on {chosen.label if chosen else self.progress.chosen_patch}.",
+            ))
         diffs = self.case.disagreements(self.case.answer_id)
         if diffs:
             diff = diffs[0]

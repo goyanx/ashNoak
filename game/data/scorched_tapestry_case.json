@@ -52,6 +52,7 @@
       "item_name": "Cinder Seal",
       "treatment_label": "cinder serum",
       "wax": "red",
+      "keeper": {"id": "hest", "name": "Hest", "title": "Cinderkeep"},
       "predicted": {"gpnmb": 1.1, "ifng": -0.8, "cd274": 0.05, "cxcr4": 0.9, "myc": -0.7}
     },
     {
@@ -60,6 +61,7 @@
       "item_name": "Ash Seal",
       "treatment_label": "ash draught",
       "wax": "gray",
+      "keeper": {"id": "illa", "name": "Illa", "title": "Ashward"},
       "predicted": {"gpnmb": 0.95, "ifng": -0.6, "cd274": 0.1, "cxcr4": -0.4, "myc": -0.55}
     },
     {
@@ -68,17 +70,35 @@
       "item_name": "Gall Seal",
       "treatment_label": "gall tincture",
       "wax": "green",
+      "keeper": {"id": "pell", "name": "Pell", "title": "Gallscribe"},
       "predicted": {"gpnmb": -0.7, "ifng": 0.5, "cd274": 0.8, "cxcr4": 0.3, "myc": 0.1}
     }
   ],
   "observation": {
     "measured": {"gpnmb": 1.2, "ifng": -0.9, "cd274": 0.08, "cxcr4": 0.7, "myc": -0.8},
     "fragments": {
-      "opening": ["gpnmb", "ifng", "cd274"],
-      "hem": ["cxcr4", "myc"]
+      "clear": ["gpnmb", "ifng", "cd274"],
+      "march": ["cxcr4"],
+      "flame": ["myc"]
     },
+    "patches": [
+      {
+        "id": "march",
+        "name": "march patch",
+        "label": "march scar",
+        "threads": ["cxcr4"],
+        "role": "separates"
+      },
+      {
+        "id": "flame",
+        "name": "flame patch",
+        "label": "flame scar",
+        "threads": ["myc"],
+        "role": "overlaps"
+      }
+    ],
     "catalog_mark": {
-      "fragment": "hem",
+      "fragment": "march",
       "wax": "gray"
     }
   },
