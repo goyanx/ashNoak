@@ -35,6 +35,7 @@ from .story_rules import (
     props_for_beat, resolve_item, unmet, advance_decision,
 )
 from .spritekit import anim_duration, frame_index, impact_time
+from .tapestry import TapestryChapter
 from .ui import (BAR_H, BottomBar, ChoicePanel, Console, DialogueBox, Fonts,
                  ModelSelect, StorySelect, draw_cursor, wrap)
 
@@ -69,6 +70,8 @@ KEY_HELP = [
     ("  M", "mute / unmute the voices"),
     ("  ESC", "pause / resume"),
     ("  Q", "abandon the story (while paused)"),
+    ("MYSTERY", ""),
+    ("  tapestry", "optional, in the first room: cloth, satchel, table"),
 ]
 
 
@@ -155,6 +158,7 @@ class Game:
         self.snapshot_text = "The story has not started."
         self.director.snapshot_provider = lambda: self.snapshot_text
         self.story = None
+        self.tapestry = None
 
     # ================================================================ loop
 
@@ -250,7 +254,10 @@ class Game:
             elif key == pygame.K_F7:
                 self.load_game()
             elif key == pygame.K_e:
-                self.dialogue.skip()
+                if self.tapestry and self.tapestry.mode:
+                    self.tapestry.close_view()
+                else:
+                    self.dialogue.skip()
             elif key == pygame.K_F3:
                 self.debug_open = not self.debug_open
                 state = "on" if self.debug_open else "off"
@@ -401,6 +408,8 @@ class Game:
         self.set_default_objective()
         for line in self.story["opening_lines"]:
             self.dialogue.push(line["speaker"], line["text"])
+        self.tapestry = TapestryChapter()
+        self.tapestry.install(self)
         self.item_grace.cancel()
         self.director.facts_provider = lambda: self.fact_text
         self.director.start(self.story)
@@ -443,6 +452,7 @@ class Game:
             "director_memory": list(self.director.agent.memory.events)
                                if self.director.agent else [],
             "world": self.world.to_dict(),
+            "tapestry": self.tapestry.to_dict() if self.tapestry else None,
         }
         try:
             os.makedirs(os.path.dirname(SAVE_PATH), exist_ok=True)
@@ -514,6 +524,8 @@ class Game:
                 for hotspot in room.hotspots:
                     if hotspot.id == spot_id:
                         hotspot.locked = bool(spot.get("locked"))
+        if self.tapestry:
+            self.tapestry.restore(data.get("tapestry"))
         self._refresh_facts()
         self.state = "play"
         self.paused = False
@@ -664,6 +676,9 @@ class Game:
 
     def _on_reaction(self, event):
         if not getattr(self, "dialogue", None) or self.story is None:
+            return
+        if self.tapestry and self.tapestry.handle_choice(self, event):
+            self._reaction_handled = True
             return
         reaction = match_reaction(event, self._reaction_ctx())
         if reaction is None:
@@ -873,6 +888,8 @@ class Game:
             self.fact_text = ""
             return
         self.fact_text = fact_sheet(self.world, self.story, self.beat)
+        if self.tapestry:
+            self.fact_text += "\n" + self.tapestry.fact_addendum()
 
     def hud_text(self):
         spec = self.beat_spec()
@@ -1073,6 +1090,12 @@ class Game:
         self.drain_director()
         self._note_director_status()
         self._sync_talk()
+        if self.tapestry and self.tapestry.mode:
+            if click:
+                self.tapestry.close_view()
+            self.dialogue.update(dt)
+            self.drain_director()
+            return
         fallback = self.item_grace.tick(dt)
         if fallback and getattr(self, "dialogue", None):
             self.dialogue.push("narrator", fallback)
@@ -1183,7 +1206,7 @@ class Game:
             return "Maren", ("npc", "princess")
         h = self.stage.room.hotspot_at(m)
         if h:
-            return h.kind, ("hotspot", h)
+            return getattr(h, "label", None) or h.kind, ("hotspot", h)
         for d in (-1, 1):
             if self.stage.exit_zone(d).collidepoint(m):
                 ok, nxt = self.stage.can_go(d)
@@ -1229,6 +1252,8 @@ class Game:
         kind = target[0]
         if kind == "hotspot":
             h = target[1]
+            if self.tapestry and self.tapestry.examine(self, h):
+                return
             self.dialogue.push("narrator", h.examine_line())
             self.director.remember(f"Kael examined the {h.kind} in {self.stage.room.name}.")
         elif kind == "npc":
@@ -1248,6 +1273,8 @@ class Game:
             if self.selected_item is not None and self.selected_item < len(self.player.inventory):
                 item = self.player.inventory[self.selected_item]
                 self.selected_item = None
+                if self.tapestry and self.tapestry.use_item(self, item, h):
+                    return
                 self.dialogue.push("narrator", f"You try the {item.name} on the {h.kind}...")
                 self.item_grace.cancel()
                 handled = self._emit(ItemUsed(
@@ -1256,17 +1283,25 @@ class Game:
                     self.item_grace.arm(item.name, h.kind)
             else:
                 self.beat_searches += 1
-                self.dialogue.push("narrator", h.examine_line())
+                if not (self.tapestry and self.tapestry.search(self, h)):
+                    self.dialogue.push("narrator", h.examine_line())
                 self._emit(Searched(
                     h.id or f"r{room.index}_{h.kind}", h.kind, room.index, room.name, h.uses))
         elif kind == "npc":
             who = target[1]
+            if (self.selected_item is not None
+                    and self.selected_item < len(self.player.inventory)):
+                item = self.player.inventory[self.selected_item]
+                if self.tapestry and self.tapestry.use_on_npc(self, item, who):
+                    self.selected_item = None
+                    return
             self.talked_this_beat.add(who)
             if who == "dragon" and self.beat >= BEATS and self.payoff_talk_t is None:
                 self.payoff_talk_t = pygame.time.get_ticks()
             pretty = "Maren" if who == "princess" else "Vexuragh"
             handled = self._emit(NpcTalked(who, pretty, room.index, room.name))
-            if not handled:
+            offered = who == "princess" and self.tapestry and self.tapestry.offer(self)
+            if not handled and not offered:
                 self.dialogue.push("narrator", f"{pretty} turns to you.")
         elif kind == "foe":
             f = target[1]
@@ -1497,6 +1532,8 @@ class Game:
             f"Inventory: {inv}\n"
             f"Bond with Maren: {self.bond}\n"
             f"Rooms unlocked: {self.stage.unlocked}/{len(self.stage.rooms)}")
+        if self.tapestry:
+            self.snapshot_text += "\n" + self.tapestry.visible_brief()
         self._refresh_facts()
         self._note_gen()
 
@@ -1691,6 +1728,8 @@ class Game:
                       self.director.status, sel, self.hover_label)
         self.dialogue.draw(s)
         self.choices.draw(s)
+        if self.tapestry:
+            self.tapestry.draw(s, self.fonts)
         if self.paused:
             veil = pygame.Surface((IW, IH), pygame.SRCALPHA)
             veil.fill((8, 8, 16, 215))

@@ -1,0 +1,93 @@
+{
+  "schema_version": 1,
+  "case_id": "scorched_tapestry_illustrative_v1",
+  "title": "The Scorched Tapestry",
+  "data_status": "illustrative_tutorial",
+  "provenance": {
+    "status": "illustrative",
+    "not_cellgemma_output": true,
+    "not_experimental_measurement": true,
+    "summary": "Tutorial numbers written for this chapter. They are not CellGemma output and they are not experimental measurements.",
+    "blog_url": "https://blog.google/innovation-and-ai/models-and-research/google-deepmind/cellgemma/",
+    "blog_date": "2026-12-01",
+    "why_illustrative": "The 1 December 2026 DeepMind CellGemma post describes a lightweight model (Gemma 4 E4B) that predicts gene-level transcriptional shifts, upward or downward relative to an expected average response, across candidate treatments. It highlights a CAR T sensitization screen targeting GPNMB in thyroid cancer cells. That post does not publish a raw per-gene numeric table of CellGemma predictions beside matching experimental measurements for three candidates under comparable conditions, so this file cannot honestly carry verified values.",
+    "records_to_replace": [
+      "candidates[].predicted",
+      "observation.measured",
+      "hidden_answer.treatment_id",
+      "provenance.status",
+      "provenance.not_cellgemma_output",
+      "provenance.not_experimental_measurement",
+      "data_status"
+    ],
+    "loader": "game.tapestry.load_case reads this schema. Replace this JSON, or pass load_case another path, when a verified case is available. The chapter does not need a new loader."
+  },
+  "translation_rule": {
+    "id": "signed_shift_to_thread",
+    "threshold": 0.25,
+    "units": "illustrative signed transcriptional shift relative to the expected average response",
+    "brighter_if": "value > threshold",
+    "dimmer_if": "value < -threshold",
+    "unchanged_if": "-threshold <= value <= threshold",
+    "applies_to": ["candidates[].predicted", "observation.measured"],
+    "same_rule_for_every_candidate_and_the_measurement": true
+  },
+  "conditions": {
+    "comparable": true,
+    "baseline": "one shared expected average response for every candidate and for the measurement",
+    "panel": "the same threads, one gene each, for every candidate and for the measurement",
+    "context": "A tutorial frame inspired by the public description of CellGemma scoring candidate treatments, including a GPNMB CAR T sensitization screen in thyroid cancer cells. This file does not reproduce that screen."
+  },
+  "threads": [
+    {"id": "gpnmb", "gene": "GPNMB", "name": "gold moth", "mark": "sun"},
+    {"id": "ifng", "gene": "IFNG", "name": "iron bell", "mark": "bell"},
+    {"id": "cd274", "gene": "CD274", "name": "shield thread", "mark": "shield"},
+    {"id": "cxcr4", "gene": "CXCR4", "name": "march thread", "mark": "arrow"},
+    {"id": "myc", "gene": "MYC", "name": "cinder name", "mark": "flame"}
+  ],
+  "candidates": [
+    {
+      "id": "seal_of_cinder",
+      "seal_name": "Seal of Cinder",
+      "item_name": "Cinder Seal",
+      "treatment_label": "cinder serum",
+      "wax": "red",
+      "predicted": {"gpnmb": 1.1, "ifng": -0.8, "cd274": 0.05, "cxcr4": 0.9, "myc": -0.7}
+    },
+    {
+      "id": "seal_of_ash",
+      "seal_name": "Seal of Ash",
+      "item_name": "Ash Seal",
+      "treatment_label": "ash draught",
+      "wax": "gray",
+      "predicted": {"gpnmb": 0.95, "ifng": -0.6, "cd274": 0.1, "cxcr4": -0.4, "myc": -0.55}
+    },
+    {
+      "id": "seal_of_gall",
+      "seal_name": "Seal of Gall",
+      "item_name": "Gall Seal",
+      "treatment_label": "gall tincture",
+      "wax": "green",
+      "predicted": {"gpnmb": -0.7, "ifng": 0.5, "cd274": 0.8, "cxcr4": 0.3, "myc": 0.1}
+    }
+  ],
+  "observation": {
+    "measured": {"gpnmb": 1.2, "ifng": -0.9, "cd274": 0.08, "cxcr4": 0.7, "myc": -0.8},
+    "fragments": {
+      "opening": ["gpnmb", "ifng", "cd274"],
+      "hem": ["cxcr4", "myc"]
+    },
+    "catalog_mark": {
+      "fragment": "hem",
+      "wax": "gray"
+    }
+  },
+  "hidden_answer": {
+    "treatment_id": "seal_of_ash",
+    "note": "Answer field only: the cloth was measured under the ash draught, even where the ash prediction disagrees."
+  },
+  "declared_disagreement": {
+    "candidate_id": "seal_of_ash",
+    "thread_id": "cxcr4"
+  }
+}
