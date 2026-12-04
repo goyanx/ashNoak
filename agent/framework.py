@@ -527,6 +527,48 @@ class Agent:
             return dict(local.diag)
         return dict(getattr(self.client, "last_diag", None) or {})
 
+    def _retry_messages(self, messages, raw):
+        follow = list(messages)
+        if raw:
+            follow.append({"role": "assistant", "content": raw[:4000]})
+        follow.append({"role": "user", "content": RETRY_NUDGE})
+        return follow
+
+    def _finish_step(self, raw, diag, calls, outcome, rejected, retries):
+        overflow = max(0, len(calls) - 5)
+        calls = calls[:5]
+        self.last_raw = display_raw(diag, raw if isinstance(raw, str) else "")
+        self.last_outcome = outcome
+        self.last_calls = calls
+        self.last_diag = diag
+        TRACE.log("agent_step", agent=self.name, outcome=outcome,
+                  calls=calls, rejected=rejected[:5],
+                  raw_chars=len(raw) if isinstance(raw, str) else 0,
+                  retries=retries, overflow=overflow)
+        return calls
+
+    async def _acomplete(self, messages, temperature):
+        achat = getattr(self.client, "achat", None)
+        if achat is None:
+            raw = self.client.chat(
+                messages,
+                schema=self.schema,
+                temperature=temperature,
+                num_predict=STEP_NUM_PREDICT,
+                think=False,
+                tag=self.name,
+            )
+        else:
+            raw = await achat(
+                messages,
+                schema=self.schema,
+                temperature=temperature,
+                num_predict=STEP_NUM_PREDICT,
+                think=False,
+                tag=self.name,
+            )
+        return raw, self._copy_diag()
+
     def step(self, observation, facts=""):
         """One perceive->reason->act cycle. Returns validated tool calls.
 
@@ -541,20 +583,23 @@ class Agent:
         retries = 0
         if outcome == "parse_failed":
             retries = 1
-            follow = list(messages)
-            if raw:
-                follow.append({"role": "assistant", "content": raw[:4000]})
-            follow.append({"role": "user", "content": RETRY_NUDGE})
-            raw, diag = self._complete(follow, RETRY_TEMPERATURE)
+            raw, diag = self._complete(self._retry_messages(messages, raw), RETRY_TEMPERATURE)
             calls, outcome, rejected = interpret_calls(raw, self.tools)
-        overflow = max(0, len(calls) - 5)
-        calls = calls[:5]
-        self.last_raw = display_raw(diag, raw if isinstance(raw, str) else "")
-        self.last_outcome = outcome
-        self.last_calls = calls
-        self.last_diag = diag
-        TRACE.log("agent_step", agent=self.name, outcome=outcome,
-                  calls=calls, rejected=rejected[:5],
-                  raw_chars=len(raw) if isinstance(raw, str) else 0,
-                  retries=retries, overflow=overflow)
-        return calls
+        return self._finish_step(raw, diag, calls, outcome, rejected, retries)
+
+    async def astep(self, observation, facts=""):
+        """`step` for the browser loop. Uses `client.achat` when it exists.
+
+        The one low-temperature retry on a bad parse is the same as `step`.
+        A transport failure (`None`) is not retried.
+        """
+        messages = self._messages(observation, facts)
+        raw, diag = await self._acomplete(messages, STEP_TEMPERATURE)
+        calls, outcome, rejected = interpret_calls(raw, self.tools)
+        retries = 0
+        if outcome == "parse_failed":
+            retries = 1
+            raw, diag = await self._acomplete(
+                self._retry_messages(messages, raw), RETRY_TEMPERATURE)
+            calls, outcome, rejected = interpret_calls(raw, self.tools)
+        return self._finish_step(raw, diag, calls, outcome, rejected, retries)

@@ -48,15 +48,23 @@ class LLMClient:
 
 
 def make_client(cfg):
-    """Ollama unless config explicitly asks for OpenRouter."""
-    from .ollama_client import OllamaClient
-    from .openrouter_client import OpenRouterClient
+    """Ollama unless config asks for OpenRouter.
+
+    The browser build always uses OpenRouter. Ollama is a local socket
+    and is not reachable from WASM.
+    """
+    from . import runtime
 
     provider = str((cfg.get("llm") or {}).get("provider") or "ollama").strip().lower()
+    if runtime.in_browser() and provider != "openrouter":
+        print("[llm] browser build uses OpenRouter only")
+        provider = "openrouter"
     if provider == "openrouter":
+        from .openrouter_client import OpenRouterClient
         return OpenRouterClient(cfg)
     if provider != "ollama":
         print(f"[llm] unknown provider {provider!r}; using ollama")
+    from .ollama_client import OllamaClient
     return OllamaClient(cfg)
 
 

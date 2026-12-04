@@ -9,7 +9,7 @@ ASSETS = os.path.join(ROOT, "assets")
 
 DEFAULTS = {
     "llm": {
-        "provider": "ollama",
+        "provider": "openrouter",
     },
     "ollama": {
         "host": "http://127.0.0.1:11434",

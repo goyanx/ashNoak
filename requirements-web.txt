@@ -1,0 +1,3 @@
+# Browser build only. Desktop play still uses requirements.txt.
+pygbag>=0.9
+pygame-ce>=2.5

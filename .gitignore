@@ -11,6 +11,8 @@ venv/
 # Game runtime
 saves/
 logs/
+build/
+*-pygbag.ogg
 assets/sprites/embrace_custom.png
 
 # OS / editor

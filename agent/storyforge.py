@@ -4,11 +4,13 @@ At boot the forge fills N slots asynchronously; the story-select screen
 reads slot snapshots each frame. Hand-written fallbacks guarantee the
 game is playable even with no LLM at all.
 """
+import asyncio
 import copy
 import threading
 
 from game.story_rules import as_beat, beat_text, effects_valid, conditions_valid
 
+from . import runtime
 from .framework import extract_json
 from .trace import TRACE
 
@@ -298,6 +300,7 @@ class StoryForge:
         self.slots = [{"status": "forging", "story": None} for _ in range(self.count)]
         self._gen = 0
         self._thread = None
+        self._task = None
 
     def snapshot(self):
         with self._lock:
@@ -309,8 +312,19 @@ class StoryForge:
             gen = self._gen
             for s in self.slots:
                 s["status"], s["story"] = "forging", None
-        self._thread = threading.Thread(target=self._run, args=(gen,), daemon=True)
-        self._thread.start()
+        task = self._task
+        if task is not None and not task.done():
+            task.cancel()
+        if runtime.in_browser():
+            self._thread = None
+            self._task = runtime.schedule(self._run_async(gen))
+            if self._task is None:
+                # No loop yet (or the schedule was dropped). Still playable.
+                self._fill_all_fallback(gen)
+        else:
+            self._task = None
+            self._thread = threading.Thread(target=self._run, args=(gen,), daemon=True)
+            self._thread.start()
 
     def _run(self, gen):
         if not self.client.available():
@@ -334,17 +348,64 @@ class StoryForge:
             print(f"[forge] slot {i}: {status} — {story['title']}")
             TRACE.log("forge_slot", slot=i, status=status, title=story["title"])
 
-    def _forge_one(self, i, used_titles):
+    async def _run_async(self, gen):
+        try:
+            if not self.client.available():
+                print("[forge] LLM unavailable — using fallback stories")
+                self._fill_all_fallback(gen)
+                return
+            used_titles = []
+            for i in range(self.count):
+                if self._stale(gen):
+                    return
+                story = await self._forge_one_async(i, used_titles)
+                if story is None:
+                    story = dict(copy.deepcopy(FALLBACK_STORIES[i % len(FALLBACK_STORIES)]), fallback=True)
+                    status = "fallback"
+                else:
+                    status = "ready"
+                used_titles.append(story["title"])
+                with self._lock:
+                    if self._gen == gen:
+                        self.slots[i] = {"status": status, "story": story}
+                print(f"[forge] slot {i}: {status} — {story['title']}")
+                TRACE.log("forge_slot", slot=i, status=status, title=story["title"])
+        except asyncio.CancelledError:
+            return
+
+    def _prompt(self, used_titles):
         variety = ""
         if used_titles:
             variety = ("\nAlready used (make this one clearly different in theme and premise): "
                        + "; ".join(used_titles))
-        prompt = STORY_PROMPT.format(content_directive=self.directive, variety=variety)
+        return STORY_PROMPT.format(content_directive=self.directive, variety=variety)
+
+    def _forge_one(self, i, used_titles):
+        prompt = self._prompt(used_titles)
         for _attempt in range(2):
             raw = self.client.chat(
                 [{"role": "user", "content": prompt}],
                 json_format=True, temperature=1.0, num_predict=1200,
                 timeout=self.timeout, tag="forge")
+            story = _valid_story(extract_json(raw))
+            if story:
+                return story
+        return None
+
+    async def _forge_one_async(self, i, used_titles):
+        prompt = self._prompt(used_titles)
+        achat = getattr(self.client, "achat", None)
+        for _attempt in range(2):
+            if achat is None:
+                raw = self.client.chat(
+                    [{"role": "user", "content": prompt}],
+                    json_format=True, temperature=1.0, num_predict=1200,
+                    timeout=self.timeout, tag="forge")
+            else:
+                raw = await achat(
+                    [{"role": "user", "content": prompt}],
+                    json_format=True, temperature=1.0, num_predict=1200,
+                    timeout=self.timeout, tag="forge")
             story = _valid_story(extract_json(raw))
             if story:
                 return story

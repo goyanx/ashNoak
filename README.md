@@ -12,6 +12,54 @@ and offers choices when a deed wakes it — not on a polling clock, and not
 by skipping a gate that is still shut. Dialogue is voiced with offline TTS.
 Adults only. See [PRD.md](PRD.md).
 
+## Play in the browser
+
+This branch runs in the browser via [pygbag](https://pygame-web.github.io/) (pygame compiled to WebAssembly). Every live model call — the Director, StoryForge, and the console — goes to OpenRouter. There is no Ollama and no local server in the browser build.
+
+The game still plays with **no API key**. You get the three hand-written scribe's-reserve stories and no live director. The title screen says so, in red, until a key is stored.
+
+### Your key stays in this browser
+
+Press `K` on the title screen and paste a key. It is written to this browser's `localStorage` under `ashoath.openrouter_api_key` and nowhere else: not `config.json`, not the quicksave, not the git repo, and not the Pages bundle. `DELETE` on that screen (or the CLEAR button) removes it. The browser build **ignores** `OPENROUTER_API_KEY` from the environment, so a key cannot be baked in at build time.
+
+A page you open can read `localStorage`. Use a **spending-limited** OpenRouter key. Anything that runs as script on that origin can see the key you pasted. The desktop build is different: it still reads `OPENROUTER_API_KEY` from the environment or a gitignored `.env`, and the in-game field only keeps a key for that process.
+
+### Build and play locally
+
+```
+pip install -r requirements-web.txt
+python -m pygbag --build --template web/pygbag.tmpl .
+python scripts/prepare_pages.py
+python -m http.server -d build/web 8000
+```
+
+Open <http://localhost:8000>. The first load downloads the Python runtime from the pygame-web CDN; that is separate from the game archive (about 1.2 MB). Click or press a key once if the page asks — that satisfies the browser's media gesture. `python main.py` still runs the desktop game from this same tree.
+
+`web/pygbag.tmpl` is the stock pygbag page with two fixes the 0.9.3 CDN needs: BrowserFS is loaded from `static/browserfs.min.js` (the CDN copy 404s), and a click or a key clears the media gate on every browser, not only Safari. The asset preload wait is also capped so a stuck counter cannot leave the page gray. `scripts/prepare_pages.py` copies BrowserFS into `build/web` and applies those same edits if a plain `pygbag --build` regenerated the page.
+
+### GitHub Pages
+
+Pushes to `browser-openrouter` run `.github/workflows/pages.yml`, which builds with pygbag and deploys `build/web`. The site stays dark until Pages is switched to GitHub Actions: **Settings → Pages → Build and deployment → Source: GitHub Actions**.
+
+### What the browser build changes
+
+| | Browser | Desktop (`python main.py`) |
+|---|---|---|
+| LLM | OpenRouter only | OpenRouter (the default on this branch) or Ollama |
+| Key | `localStorage`, entered in game | `OPENROUTER_API_KEY` / `.env`, or `K` for this session |
+| Director and forge | asyncio tasks, `fetch` | background threads, `requests` |
+| Saves | `localStorage` (`ashoath.quicksave`) | `saves/quicksave.json` |
+| Voices | Web Speech API, or silence if the browser blocks it | pyttsx3 |
+| Session trace | off (it would hold full prompts in the tab) | `logs/session_*.jsonl` |
+| Pixel art | the files shipped in `assets/` | generated on first launch if those files are missing |
+| Sound | short `.ogg` files | the same `.ogg` files, or synthesized buffers if an ogg will not load |
+
+F3 (director debug) and the backtick console still work. Without a key the lamp is red and F3 shows `OPENROUTER_API_KEY is not set`; the console says there is no live director.
+
+Model choice (`L`) is remembered in `localStorage` in the browser. It is a model id, not a secret.
+
+The WASM runtime is single-threaded. Director and forge calls yield, so the picture keeps moving while a request is in flight, but a long reply still feels slow and there is no second core to hide it. The game archive is the pixel art plus the Python sources (on the order of a couple of megabytes); the CPython/pygame runtime is downloaded from the pygame-web CDN the first time you open the page. Voices depend on the browser allowing `speechSynthesis` after a click. If it refuses, the lines still appear as text.
+
 ## Requirements
 
 - Python 3.12+ (tested on 3.14), Windows
@@ -71,7 +119,8 @@ Pixel art is generated on first launch (`assets/generate_assets.py`).
 > soften the directive if that is not what you want.
 >
 > **Performance note:** story generation and each director call are real
-> LLM calls on a background thread (they never block rendering). The
+> LLM calls off the render loop (a background thread on desktop, an asyncio
+> task in the browser). They never block rendering. The
 > director wakes when you act, not on a clock. Ordinary deeds in the same
 > moment share one call (`director_debounce_seconds`, default 0.6). Set
 > `director_idle_ambient_seconds` above 0 only if you want a line while
@@ -250,7 +299,7 @@ the side-view walk.
 
 | Key | Meaning |
 |---|---|
-| `llm.provider` | `ollama` (default) or `openrouter` |
+| `llm.provider` | `openrouter` (default on this branch) or `ollama` (desktop only; the browser build forces OpenRouter) |
 | `ollama.model` | preferred local model; falls back to any installed chat model |
 | `openrouter.model` | OpenRouter model id (default `openai/gpt-4o-mini`, cheap and reliable at structured JSON) |
 | `openrouter.base_url` | API root (default `https://openrouter.ai/api/v1`) |
@@ -311,10 +360,12 @@ to `config.json` or the repo.
 2. Put the key in the environment. Export it in the shell (`export OPENROUTER_API_KEY=sk-or-...`), or copy [`.env.example`](.env.example) to `.env` and set the same name there. `.env` is gitignored, loaded at startup, and does not override a variable you already exported.
 3. In `config.json` set `"llm": {"provider": "openrouter"}`. `openrouter.model` defaults to `openai/gpt-4o-mini` (inexpensive, and it honors structured JSON). Change `openrouter.model` or press `L` on the title screen to pick another. The picker lists a few cheap JSON-capable models plus whatever you configured. It does not upload the key.
 4. `python main.py`
-5. The title bar should read `OpenRouter: openai/gpt-4o-mini`. If the key is missing it reads `OpenRouter: no API key` in red, the in-game lamp goes red, and F3 shows `OPENROUTER_API_KEY is not set`. Stories still play from the scribe's reserve.
+5. The title bar should read `OpenRouter: openai/gpt-4o-mini`. If the key is missing it reads `OpenRouter: no API key` in red, the in-game lamp goes red, and F3 shows `OPENROUTER_API_KEY is not set`. Stories still play from the scribe's reserve. In the browser, press `K` and paste the key instead of using the environment; the title screen explains that the live director stays off until you do.
 6. Press F3 during play. The overlay starts with `openrouter` and the model id.
 
-To go back to a local model, set `llm.provider` to `ollama` and restart.
+To go back to a local model on the desktop, set `llm.provider` to `ollama` and restart. The browser build cannot reach Ollama.
+
+OpenRouter is called from the page with `fetch`. The request sends `HTTP-Referer` and `X-Title`, which OpenRouter asks for. If the browser blocks the call (CORS, an extension, or a downed network), the lamp goes red, F3 shows the error, and play continues on the lines the engine already has. A spending-limited key is still the right kind of key for a page.
 
 ## Content note
 

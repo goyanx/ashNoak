@@ -5,6 +5,7 @@ and story gates run before the frame ends. The director is told afterwards
 and may narrate — it does not get to skip a beat.
 """
 import array
+import asyncio
 import json
 import math
 import os
@@ -13,6 +14,8 @@ import sys
 
 import pygame
 
+from agent import runtime
+from agent import webstore
 from agent.director import Director, ItemGrace
 from agent.llm import make_client
 from agent.storyforge import StoryForge
@@ -83,6 +86,77 @@ def _blit_feet(surf, sprite, x, y, direction="side"):
     surf.blit(img, (int(x - px), int(y - py)))
 
 
+def _mask_key(text):
+    text = str(text or "")
+    if not text:
+        return ""
+    if len(text) <= 4:
+        return "•" * len(text)
+    return ("•" * (len(text) - 4)) + text[-4:]
+
+
+def _desktop_clipboard():
+    try:
+        import pygame.scrap
+        pygame.scrap.init()
+        raw = pygame.scrap.get(pygame.SCRAP_TEXT)
+        if not raw:
+            return ""
+        if isinstance(raw, bytes):
+            raw = raw.decode("utf-8", "replace")
+        return str(raw).replace("\x00", "")
+    except Exception:
+        return ""
+
+
+class _Silent:
+    """Stand-in when the mixer cannot load an ogg or build a buffer."""
+
+    def play(self, *args, **kwargs):
+        return None
+
+
+_SFX_SPEC = {
+    "slash": (900, 300, 0.09, 0.2, False),
+    "hit": (200, 80, 0.12, 0.2, True),
+    "die": (400, 60, 0.4, 0.2, True),
+    "beat": (520, 1040, 0.25, 0.15, False),
+    "pick": (620, 940, 0.12, 0.15, False),
+    "step": (160, 140, 0.03, 0.05, True),
+    "check": (300, 800, 0.2, 0.12, False),
+}
+
+
+def load_sfx():
+    """Prefer packaged .ogg files. pygbag's mixer wants ogg, not raw buffers.
+
+    Desktop falls back to the original synthesized buffers when an ogg
+    will not load. A missing mixer yields silent sounds so the game still runs.
+    """
+    from .settings import ASSETS
+    sounds = {}
+    try:
+        mixer_ok = bool(pygame.mixer.get_init())
+    except Exception:
+        mixer_ok = False
+    for name, spec in _SFX_SPEC.items():
+        path = os.path.join(ASSETS, "sounds", name + ".ogg")
+        sound = None
+        if mixer_ok and os.path.exists(path):
+            try:
+                sound = pygame.mixer.Sound(path)
+            except Exception as exc:
+                print("[audio]", name, exc)
+        if sound is None and mixer_ok and not runtime.in_browser():
+            try:
+                f0, f1, dur, vol, noise = spec
+                sound = synth(f0, f1, dur, vol=vol, noise=noise)
+            except Exception as exc:
+                print("[audio] synth", name, exc)
+        sounds[name] = sound or _Silent()
+    return sounds
+
+
 def synth(f0, f1, dur, vol=0.2, noise=False, sr=22050):
     n = int(sr * dur)
     buf = array.array("h")
@@ -98,7 +172,14 @@ def synth(f0, f1, dur, vol=0.2, noise=False, sr=22050):
 
 class Game:
     def __init__(self):
-        pygame.mixer.pre_init(22050, -16, 1, 512)
+        # The browser pygame build often has no mixer until an audio
+        # context exists, and sometimes no mixer at all. Skip it rather
+        # than refusing to open the window.
+        try:
+            if hasattr(pygame, "mixer"):
+                pygame.mixer.pre_init(22050, -16, 1, 512)
+        except Exception as exc:
+            print("[audio] pre_init", exc)
         pygame.init()
         pygame.display.set_caption("Ash & Oath — knight / princess / dragon")
         self.window = pygame.display.set_mode((IW * SCALE, IH * SCALE))
@@ -110,15 +191,7 @@ class Game:
         self.art = assets_mod.load_all()
         TRACE.start(ROOT, CONFIG.get("trace_log", True))
 
-        self.sfx = {
-            "slash": synth(900, 300, 0.09),
-            "hit": synth(200, 80, 0.12, noise=True),
-            "die": synth(400, 60, 0.4, noise=True),
-            "beat": synth(520, 1040, 0.25, vol=0.15),
-            "pick": synth(620, 940, 0.12, vol=0.15),
-            "step": synth(160, 140, 0.03, vol=0.05, noise=True),
-            "check": synth(300, 800, 0.2, vol=0.12),
-        }
+        self.sfx = load_sfx()
 
         self.speaker = Speaker(CONFIG)
         self.client = make_client(CONFIG)
@@ -155,12 +228,25 @@ class Game:
         self.snapshot_text = "The story has not started."
         self.director.snapshot_provider = lambda: self.snapshot_text
         self.story = None
+        self.api_input = ""
+        self.key_note = ""
+        self._paste_promise = None
+        self._key_buttons = {}
+        self._key_hit = None
+        self._running = True
 
     # ================================================================ loop
 
-    def run(self):
-        while True:
-            dt = min(0.05, self.clock.tick(FPS) / 1000.0)
+    async def run(self):
+        self._running = True
+        while self._running:
+            # clock.tick(fps) sleeps. That blocks the browser's only thread,
+            # so the WASM build measures the frame and yields instead.
+            if runtime.in_browser():
+                dt = min(0.05, self.clock.tick(0) / 1000.0)
+            else:
+                dt = min(0.05, self.clock.tick(FPS) / 1000.0)
+            await self._service_paste()
             click = rclick = False
             for ev in pygame.event.get():
                 if ev.type == pygame.QUIT:
@@ -184,10 +270,14 @@ class Game:
             self.draw()
             pygame.transform.scale(self.screen, self.window.get_size(), self.window)
             pygame.display.flip()
+            await asyncio.sleep(0)
 
     def quit(self):
         TRACE.log("session_end")
         self.director.stop()
+        self._running = False
+        if runtime.in_browser():
+            return
         pygame.quit()
         sys.exit(0)
 
@@ -202,6 +292,9 @@ class Game:
                 self.console.log("] " + text, (235, 225, 200))
                 self.console_command(text)
             return
+        if self.state == "key":
+            self.key_screen_key(ev)
+            return
         if key == pygame.K_m:
             self.speaker.toggle_mute()
         if self.state == "menu":
@@ -209,6 +302,8 @@ class Game:
                 self.state = "select"
             elif key == pygame.K_l:
                 self.open_models()
+            elif key == pygame.K_k:
+                self.open_key_screen()
             elif key in (pygame.K_c, pygame.K_F7):
                 self.load_game()
             elif key == pygame.K_ESCAPE:
@@ -302,10 +397,24 @@ class Game:
 
     def menu_click(self):
         if self.state == "menu":
-            if pygame.Rect(0, IH - 24, IW, 24).collidepoint(self.mouse):
+            if self._key_hit is not None and self._key_hit.collidepoint(self.mouse):
+                self.open_key_screen()
+            elif pygame.Rect(0, IH - 24, IW, 24).collidepoint(self.mouse):
                 self.open_models()
             else:
                 self.state = "select"
+        elif self.state == "key":
+            for name, rect in self._key_buttons.items():
+                if rect.collidepoint(self.mouse):
+                    if name == "paste":
+                        self._request_paste()
+                    elif name == "save":
+                        self._commit_api_key()
+                    elif name == "clear":
+                        self._clear_stored_key()
+                    elif name == "back":
+                        self.state = "menu"
+                    return
         elif self.state == "models":
             chosen = self.models.mouse(self.mouse, True)
             if chosen:
@@ -344,7 +453,16 @@ class Game:
         self.state = "select"
 
     def persist_model(self, name):
-        """Write the choice back to config.json so it survives a restart."""
+        """Write the choice back to config.json so it survives a restart.
+
+        The browser package is not a place to rewrite config. The model
+        name (never the key) goes to localStorage instead.
+        """
+        if runtime.in_browser():
+            webstore.set_model(name)
+            section = getattr(self.client, "config_section", None) or "openrouter"
+            CONFIG.setdefault(section, {})["model"] = name
+            return
         path = os.path.join(ROOT, "config.json")
         try:
             with open(path, encoding="utf-8") as f:
@@ -445,18 +563,34 @@ class Game:
             "world": self.world.to_dict(),
         }
         try:
-            os.makedirs(os.path.dirname(SAVE_PATH), exist_ok=True)
-            with open(SAVE_PATH, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=1)
+            if runtime.in_browser():
+                webstore.set_save(json.dumps(data))
+            else:
+                os.makedirs(os.path.dirname(SAVE_PATH), exist_ok=True)
+                with open(SAVE_PATH, "w", encoding="utf-8") as f:
+                    json.dump(data, f, indent=1)
             self.dialogue.push("narrator", "Saved. The ink dries.")
             TRACE.log("save", beat=self.beat, room=self.stage.room.name)
-        except OSError as e:
+        except (OSError, TypeError, ValueError) as e:
             self.dialogue.push("narrator", f"The scribe's hand failed: {e}")
+
+    def _has_save(self):
+        if runtime.in_browser():
+            return webstore.has_save()
+        return os.path.exists(SAVE_PATH)
+
+    def _read_save(self):
+        if runtime.in_browser():
+            raw = webstore.get_save()
+            if not raw:
+                raise OSError("no browser save")
+            return json.loads(raw)
+        with open(SAVE_PATH, encoding="utf-8") as f:
+            return json.load(f)
 
     def load_game(self):
         try:
-            with open(SAVE_PATH, encoding="utf-8") as f:
-                data = json.load(f)
+            data = self._read_save()
         except (OSError, ValueError):
             if self.state == "play":
                 self.dialogue.push("narrator", "No saved story to return to.")
@@ -1500,12 +1634,144 @@ class Game:
         self._refresh_facts()
         self._note_gen()
 
+    # ================================================================ openrouter key
+
+    def open_key_screen(self):
+        if getattr(self.client, "provider", "") != "openrouter":
+            return
+        getter = getattr(self.client, "api_key", None)
+        current = getter() if callable(getter) else ""
+        self.api_input = webstore.clean_api_key(current)
+        self.key_note = ""
+        self.state = "key"
+
+    def key_screen_key(self, ev):
+        key = ev.key
+        mods = pygame.key.get_mods()
+        if key == pygame.K_ESCAPE:
+            self.state = "menu"
+            return
+        if key in (pygame.K_RETURN, pygame.K_KP_ENTER):
+            self._commit_api_key()
+            return
+        if key == pygame.K_DELETE or (key == pygame.K_BACKSPACE and mods & pygame.KMOD_CTRL):
+            self._clear_stored_key()
+            return
+        if key == pygame.K_BACKSPACE:
+            self.api_input = self.api_input[:-1]
+            return
+        if key == pygame.K_v and (mods & (pygame.KMOD_CTRL | pygame.KMOD_META)):
+            self._request_paste()
+            return
+        chunk = ev.unicode or ""
+        if chunk and (len(chunk) > 1 or (chunk.isprintable() and not chunk.isspace())):
+            self.api_input = webstore.clean_api_key(self.api_input + chunk)
+
+    def _request_paste(self):
+        """Start a clipboard read during the click or key, which is the user gesture."""
+        if runtime.in_browser():
+            try:
+                import platform
+                self._paste_promise = platform.window.navigator.clipboard.readText()
+            except Exception:
+                self._paste_promise = None
+                self.key_note = "Clipboard blocked. Type the key."
+            return
+        self._paste_promise = "desktop"
+
+    async def _service_paste(self):
+        promise = self._paste_promise
+        if promise is None:
+            return
+        self._paste_promise = None
+        try:
+            if promise == "desktop":
+                text = _desktop_clipboard()
+            else:
+                text = await runtime.await_js(promise)
+        except Exception as exc:
+            print("[clipboard]", type(exc).__name__)
+            self.key_note = "Clipboard blocked. Type the key, or allow paste."
+            return
+        if self.state != "key" or not text:
+            return
+        self.api_input = webstore.clean_api_key(text)
+        if runtime.in_browser():
+            self.key_note = "Pasted. ENTER stores it in this browser only."
+        else:
+            self.key_note = "Pasted. ENTER keeps it for this session."
+
+    def _commit_api_key(self):
+        key = webstore.clean_api_key(self.api_input)
+        if not key:
+            self.key_note = "No key yet. Paste one, or ESC to play the reserve stories."
+            return
+        if runtime.in_browser():
+            webstore.set_api_key(key)
+        else:
+            os.environ["OPENROUTER_API_KEY"] = key
+        self.api_input = key
+        self.key_note = ""
+        self._refresh_client_after_key()
+        self.state = "menu"
+
+    def _clear_stored_key(self):
+        if runtime.in_browser():
+            webstore.clear_api_key()
+        else:
+            os.environ.pop("OPENROUTER_API_KEY", None)
+        self.api_input = ""
+        self.key_note = "Key cleared. Reserve stories, no live director."
+        self._refresh_client_after_key()
+
+    def _refresh_client_after_key(self):
+        self.client.last_error = None
+        if hasattr(self.client, "last_diag"):
+            self.client.last_diag = {}
+        # Outlines forged before the key existed are the scribe's reserve.
+        self.forge.start()
+
+    def draw_key(self, s):
+        s.fill((14, 12, 28))
+        s.blit(self.fonts.text("OPENROUTER KEY", (216, 168, 50), big=True), (78, 8))
+        if runtime.in_browser():
+            note = ("Stored only in this browser's localStorage. Not written into the game. "
+                    "Sent only to OpenRouter. Use a spending-limited key.")
+        else:
+            note = ("This session only. Not written to config.json or the repo. "
+                    "A .env file is how a desktop key survives a restart.")
+        y = 28
+        for line in wrap(self.fonts.small, note, IW - 16)[:3]:
+            s.blit(self.fonts.text(line, (170, 175, 195)), (8, y))
+            y += 10
+        box = pygame.Rect(8, 62, IW - 16, 16)
+        pygame.draw.rect(s, (24, 22, 40), box)
+        pygame.draw.rect(s, (216, 168, 50), box, 1)
+        shown = _mask_key(self.api_input) or "paste or type — the key is not shown in full"
+        s.blit(self.fonts.text(shown[-42:], (230, 225, 210)), (12, 66))
+        if self.key_note:
+            s.blit(self.fonts.text(self.key_note[:52], (200, 160, 90)), (8, 84))
+        s.blit(self.fonts.text("ENTER save   CTRL+V paste   DELETE clear   ESC back",
+                               (140, 145, 165)), (8, 100))
+        labels = (("paste", "PASTE"), ("save", "SAVE"), ("clear", "CLEAR"), ("back", "BACK"))
+        self._key_buttons = {}
+        x = 8
+        for name, label in labels:
+            rect = pygame.Rect(x, 128, 72, 16)
+            self._key_buttons[name] = rect
+            pygame.draw.rect(s, (34, 32, 58), rect)
+            pygame.draw.rect(s, (216, 168, 50), rect, 1)
+            s.blit(self.fonts.text(label, (230, 225, 210)), (rect.x + 14, rect.y + 4))
+            x += 78
+
     # ================================================================ drawing
 
     def draw(self):
         s = self.screen
         if self.state == "menu":
             self.draw_menu(s)
+        elif self.state == "key":
+            self.draw_key(s)
         elif self.state == "models":
             self.models.draw(s)
         elif self.state == "select":
@@ -1521,13 +1787,6 @@ class Game:
     def draw_menu(self, s):
         s.fill((14, 12, 28))
         t = pygame.time.get_ticks() / 1000
-        s.blit(self.fonts.text("ASH & OATH", (216, 168, 50), big=True), (118, 30))
-        s.blit(self.fonts.text("a story directed by a machine that dreams", (140, 145, 165)), (62, 50))
-        spr = self.art["sprites"]
-        bobby = int(math.sin(t * 3) * 2)
-        _blit_feet(s, spr["knight"], 70, 132 + bobby)
-        _blit_feet(s, spr["princess"], 128, 132 - bobby, direction="front")
-        _blit_feet(s, spr["dragon"], 236, 134 + bobby)
         status_of = getattr(self.client, "menu_status", None)
         if callable(status_of):
             status, online = status_of()
@@ -1535,13 +1794,42 @@ class Game:
             model = self.client.resolve_model()
             online = bool(model)
             status = f"LLM: {model.split(':')[0][:34]}" if model else "LLM offline — scribe's reserve stories"
+        openrouter = getattr(self.client, "provider", "") == "openrouter"
+        self._key_hit = None
+        if openrouter and not online:
+            s.blit(self.fonts.text("ASH & OATH", (216, 168, 50), big=True), (118, 8))
+            s.blit(self.fonts.text("a story directed by a machine that dreams", (140, 145, 165)), (62, 26))
+            if runtime.in_browser():
+                note = ("No API key in this browser. Scribe's reserve still plays. "
+                        "There is no live director until you press K and paste a spending-limited key.")
+            else:
+                note = ("No API key. Scribe's reserve still plays, with no live director. "
+                        "Set OPENROUTER_API_KEY, or press K for this session.")
+            y = 40
+            lines = wrap(self.fonts.small, note, IW - 16)[:3]
+            for line in lines:
+                s.blit(self.fonts.text(line, (200, 120, 80)), (8, y))
+                y += 10
+            self._key_hit = pygame.Rect(8, 40, IW - 16, max(10, y - 40))
+            feet = 118
+        else:
+            s.blit(self.fonts.text("ASH & OATH", (216, 168, 50), big=True), (118, 30))
+            s.blit(self.fonts.text("a story directed by a machine that dreams", (140, 145, 165)), (62, 50))
+            feet = 132
+        spr = self.art["sprites"]
+        bobby = int(math.sin(t * 3) * 2)
+        _blit_feet(s, spr["knight"], 70, feet + bobby)
+        _blit_feet(s, spr["princess"], 128, feet - bobby, direction="front")
+        _blit_feet(s, spr["dragon"], 236, feet + 2 + bobby)
         s.blit(self.fonts.text(status, (110, 160, 110) if online else (200, 120, 80)), (8, IH - 22))
-        hint = self.fonts.text("L — change model", (150, 150, 175))
+        hint_text = "L model  ·  K key" if openrouter else "L — change model"
+        hint = self.fonts.text(hint_text, (150, 150, 175))
         s.blit(hint, (IW - hint.get_width() - 6, IH - 22))
+        blink_y = 148 if (openrouter and not online) else 150
         if int(t * 2) % 2:
-            s.blit(self.fonts.text("CLICK OR PRESS ENTER", (230, 225, 210)), (108, 150))
-        if os.path.exists(SAVE_PATH):
-            s.blit(self.fonts.text("C — continue the saved story", (216, 168, 50)), (108, 136))
+            s.blit(self.fonts.text("CLICK OR PRESS ENTER", (230, 225, 210)), (108, blink_y))
+        if self._has_save():
+            s.blit(self.fonts.text("C — continue the saved story", (216, 168, 50)), (108, blink_y - 14))
 
     def draw_intimacy(self, s):
         room = self.stage.room
@@ -1704,7 +1992,7 @@ class Game:
                     s.blit(self.fonts.text(key.strip().upper().ljust(12), (216, 168, 50)), (32, y))
                     s.blit(self.fonts.text(desc, (210, 210, 200)), (110, y))
                 y += 9
-            saved = "quicksave present" if os.path.exists(SAVE_PATH) else "no save yet"
+            saved = "quicksave present" if self._has_save() else "no save yet"
             s.blit(self.fonts.text(saved, (110, 120, 150)), (24, y + 2))
         if not self.console.open and pygame.key.get_pressed()[pygame.K_TAB]:
             self.draw_beats(s)

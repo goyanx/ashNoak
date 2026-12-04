@@ -9,10 +9,12 @@ changes drop lines that would play in the wrong place.
 
 The render loop never waits on the model.
 """
+import asyncio
 import queue
 import threading
 import time
 
+from . import runtime
 from .framework import Agent, Tool
 from .trace import TRACE
 from game.story_rules import format_beat_line
@@ -177,6 +179,7 @@ class Director:
         self._nudge = threading.Event()
         self._stop = threading.Event()
         self._thread = None
+        self._task = None
         self._last_tick = 0.0
         self._busy = False
         self.status = "idle"
@@ -209,13 +212,22 @@ class Director:
         # the opening as already due. The worker itself waits on events.
         self._last_tick = time.monotonic() - self.interval
         self.status = "summoned"
-        self._thread = threading.Thread(target=lambda: self._run(stop), daemon=True)
-        self._thread.start()
+        if runtime.in_browser():
+            self._thread = None
+            self._task = runtime.schedule(self._run_async(stop))
+        else:
+            self._task = None
+            self._thread = threading.Thread(target=lambda: self._run(stop), daemon=True)
+            self._thread.start()
 
     def stop(self):
         self._stop.set()
         self._nudge.set()
+        task = self._task
+        self._task = None
         self._thread = None
+        if task is not None and not task.done():
+            task.cancel()
 
     # ------------------------------------------------------------ game-side API
 
@@ -264,26 +276,53 @@ class Director:
         self.agent.memory.add(
             f'CONSOLE: the player spoke to you directly, out of character: "{text}"')
 
+        if runtime.in_browser():
+            task = runtime.schedule(self._converse_async(text, callback))
+            if task is None:
+                callback("(the director cannot answer right now)")
+            return
+
         def work():
-            messages = [
-                {"role": "system", "content":
-                    self.agent.persona + "\n\nThe player has opened a debug console "
-                    "to talk to YOU, the game master, out of character. Answer in "
-                    "plain text (no JSON, no tool calls), under 100 words. If they "
-                    "give an instruction, acknowledge it and carry it into the "
-                    "story on your next turn."},
-                {"role": "user", "content":
-                    f"RECENT EVENTS:\n{self.agent.memory.render()}\n\n"
-                    "CURRENT GAME STATE:\n"
-                    f"{self.snapshot_provider() if self.snapshot_provider else '?'}\n\n"
-                    f"PLAYER (console): {text}"},
-            ]
-            reply = self.client.chat(messages, temperature=0.7, num_predict=300,
-                                     tag="console")
+            reply = self.client.chat(self._console_messages(text), temperature=0.7,
+                                     num_predict=300, tag="console")
             callback((reply or "").strip() or "(silence — the LLM did not answer)")
             self._nudge.set()  # let any instruction reach the story promptly
 
         threading.Thread(target=work, daemon=True).start()
+
+    def _console_messages(self, text):
+        return [
+            {"role": "system", "content":
+                self.agent.persona + "\n\nThe player has opened a debug console "
+                "to talk to YOU, the game master, out of character. Answer in "
+                "plain text (no JSON, no tool calls), under 100 words. If they "
+                "give an instruction, acknowledge it and carry it into the "
+                "story on your next turn."},
+            {"role": "user", "content":
+                f"RECENT EVENTS:\n{self.agent.memory.render()}\n\n"
+                "CURRENT GAME STATE:\n"
+                f"{self.snapshot_provider() if self.snapshot_provider else '?'}\n\n"
+                f"PLAYER (console): {text}"},
+        ]
+
+    async def _converse_async(self, text, callback):
+        try:
+            startup = getattr(self.client, "startup_error", None)
+            blocked = startup() if callable(startup) else None
+            if blocked:
+                callback("(no live director — " + blocked + ")")
+                return
+            achat = getattr(self.client, "achat", None)
+            if achat is None:
+                reply = self.client.chat(self._console_messages(text), temperature=0.7,
+                                         num_predict=300, tag="console")
+            else:
+                reply = await achat(self._console_messages(text), temperature=0.7,
+                                    num_predict=300, tag="console")
+            callback((reply or "").strip() or "(silence — the LLM did not answer)")
+            self._nudge.set()
+        except asyncio.CancelledError:
+            return
 
     def drain(self):
         """Game thread: pop all pending tool calls."""
@@ -315,6 +354,61 @@ class Director:
             if stop.is_set():
                 return
             self._tick(batch)
+
+    async def _wait_nudge(self, stop, timeout):
+        """Poll the nudge without blocking the browser's only thread."""
+        start = time.monotonic()
+        while not stop.is_set():
+            if self._nudge.is_set():
+                return True
+            if timeout is not None and (time.monotonic() - start) >= timeout:
+                return False
+            remaining = 0.05
+            if timeout is not None:
+                remaining = min(0.05, max(0.0, timeout - (time.monotonic() - start)))
+            await asyncio.sleep(remaining)
+        return False
+
+    async def _run_async(self, stop):
+        try:
+            while not stop.is_set():
+                timeout = self.idle_ambient if self.idle_ambient > 0 else None
+                signaled = await self._wait_nudge(stop, timeout)
+                if stop.is_set():
+                    return
+                if not signaled:
+                    await self._tick_async([])
+                    continue
+                batch = await self._coalesce_async(stop)
+                if stop.is_set():
+                    return
+                await self._tick_async(batch)
+        except asyncio.CancelledError:
+            return
+
+    async def _coalesce_async(self, stop):
+        self._nudge.clear()
+        held = self._pull()
+        if not held:
+            return []
+        while not stop.is_set():
+            priority = min(item[0] for item in held)
+            if priority <= 0:
+                return [item[3] for item in held]
+            oldest = min(item[2] for item in held)
+            remain = self.debounce - (time.monotonic() - oldest)
+            if remain <= 0:
+                return [item[3] for item in held]
+            await self._wait_nudge(stop, remain)
+            if stop.is_set():
+                return [item[3] for item in held]
+            self._nudge.clear()
+            more = self._pull()
+            if more:
+                held.extend(more)
+                continue
+            return [item[3] for item in held]
+        return [item[3] for item in held]
 
     def _pull(self):
         with self._q_lock:
@@ -372,13 +466,17 @@ class Director:
         body = "\n".join(f"- {line}" for line in lines)
         return f"{base}\n\nEVENTS THIS TURN:\n{body}"
 
-    def _tick(self, batch=None):
+    def _prepare_tick(self, batch):
+        """Return (observation, facts, generation), or None if the tick is done.
+
+        A missing key lands here: red lamp, no request, and the caller does
+        not mark the director busy.
+        """
         if not (self.agent and self.snapshot_provider):
-            return
+            return None
         startup = getattr(self.client, "startup_error", None)
         blocked = startup() if callable(startup) else None
         if blocked:
-            # Missing key or other config error: red lamp, no fake "thinking".
             self.status = "error"
             self._last_tick = time.monotonic()
             self.agent.last_outcome = "error"
@@ -387,50 +485,79 @@ class Director:
             if getattr(self, "_startup_logged", None) != blocked:
                 print("[director]", blocked)
                 self._startup_logged = blocked
-            return
+            return None
         self._busy = True
         self.status = "thinking"
         self._last_tick = time.monotonic()
         generation = self._gen_snapshot()
-        try:
-            observation = self._observation(batch)
-            facts = ""
-            if self.facts_provider:
-                try:
-                    facts = self.facts_provider() or ""
-                except Exception:
-                    facts = ""
-            calls = self.agent.step(observation, facts=facts)
-            calls = filter_stale_calls(calls, generation, self._gen_snapshot())
-            for c in calls:
-                queued = dict(c)
-                queued["generation"] = generation
-                self.out.put(queued)
-                if c["tool"] in ("say", "narrate"):
-                    who = c["args"].get("speaker", "narrator")
-                    self.agent.memory.add(f'{who} said: "{c["args"].get("text", "")}"')
-                else:
-                    self.agent.memory.add(f"director did {c['tool']} {c['args']}")
-            outcome = getattr(self.agent, "last_outcome", "idle")
-            if calls:
-                self.status = f"acted ({len(calls)} calls)"
-            elif outcome == "error":
-                self.status = "error"
-                print("[director] tick failed:", self._diag_error() or "no reply")
-            elif outcome == "parse_failed":
-                self.status = "parse_failed"
-                print("[director] reply was not usable tool calls")
+        observation = self._observation(batch)
+        facts = ""
+        if self.facts_provider:
+            try:
+                facts = self.facts_provider() or ""
+            except Exception:
+                facts = ""
+        return observation, facts, generation
+
+    def _accept_tick(self, calls, generation):
+        calls = filter_stale_calls(calls, generation, self._gen_snapshot())
+        for c in calls:
+            queued = dict(c)
+            queued["generation"] = generation
+            self.out.put(queued)
+            if c["tool"] in ("say", "narrate"):
+                who = c["args"].get("speaker", "narrator")
+                self.agent.memory.add(f'{who} said: "{c["args"].get("text", "")}"')
             else:
-                self.status = "idle"
-            self._publish_debug()
-        except Exception as e:  # never let the director kill the game
-            print("[director] tick failed:", e)
-            TRACE.log("director_error", error=str(e))
+                self.agent.memory.add(f"director did {c['tool']} {c['args']}")
+        outcome = getattr(self.agent, "last_outcome", "idle")
+        if calls:
+            self.status = f"acted ({len(calls)} calls)"
+        elif outcome == "error":
             self.status = "error"
-            self._publish_debug(error=str(e))
+            print("[director] tick failed:", self._diag_error() or "no reply")
+        elif outcome == "parse_failed":
+            self.status = "parse_failed"
+            print("[director] reply was not usable tool calls")
+        else:
+            self.status = "idle"
+        self._publish_debug()
+
+    def _fail_tick(self, exc):
+        print("[director] tick failed:", exc)
+        TRACE.log("director_error", error=str(exc))
+        self.status = "error"
+        self._publish_debug(error=str(exc))
+
+    def _finish_tick(self):
+        self._last_tick = time.monotonic()
+        self._busy = False
+
+    def _tick(self, batch=None):
+        prepared = self._prepare_tick(batch)
+        if prepared is None:
+            return
+        observation, facts, generation = prepared
+        try:
+            calls = self.agent.step(observation, facts=facts)
+            self._accept_tick(calls, generation)
+        except Exception as e:  # never let the director kill the game
+            self._fail_tick(e)
         finally:
-            self._last_tick = time.monotonic()
-            self._busy = False
+            self._finish_tick()
+
+    async def _tick_async(self, batch=None):
+        prepared = self._prepare_tick(batch)
+        if prepared is None:
+            return
+        observation, facts, generation = prepared
+        try:
+            calls = await self.agent.astep(observation, facts=facts)
+            self._accept_tick(calls, generation)
+        except Exception as e:
+            self._fail_tick(e)
+        finally:
+            self._finish_tick()
 
     def _diag_error(self):
         diag = getattr(self.agent, "last_diag", None) or {}

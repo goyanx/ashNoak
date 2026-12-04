@@ -13,6 +13,8 @@ import os
 import threading
 import time
 
+from . import runtime
+
 
 class Trace:
     def __init__(self):
@@ -22,6 +24,10 @@ class Trace:
         self.path = None
 
     def start(self, root, enabled=True):
+        # The browser has no durable log folder, and a session trace holds
+        # full prompts. Keep it on the desktop.
+        if runtime.in_browser():
+            enabled = False
         if not enabled or self._f:
             return
         try:

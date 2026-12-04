@@ -9,10 +9,19 @@ director's parser and retry stay the same either way.
 """
 import json
 import os
+import sys
 import time
 
-import requests
+# requests talks to the network with blocking sockets. The browser build
+# never imports it; achat() uses the Fetch API instead.
+if sys.platform != "emscripten":
+    import requests
+else:
+    requests = None
 
+from . import openrouter_fetch
+from . import runtime
+from . import webstore
 from .dotenv import load_dotenv
 from .framework import _as_text, visible_reply
 from .llm import LLMClient, error_detail, format_rejected
@@ -45,10 +54,22 @@ class OpenRouterClient(LLMClient):
         self.timeout = (cfg.get("ollama") or {}).get("request_timeout_seconds", 120)
         # schema -> json_object -> plain, remembered after a 400.
         self._format_mode = "schema"
+        if runtime.in_browser():
+            stored = webstore.get_model()
+            if stored:
+                self.preferred = stored
+                self._model = stored
 
     # ------------------------------------------------------------ discovery
 
     def api_key(self):
+        """Desktop reads the environment. The browser reads localStorage only.
+
+        A key that happened to be in the build environment is ignored in
+        the browser, so a packaged game cannot carry one.
+        """
+        if runtime.in_browser():
+            return (webstore.get_api_key() or "").strip()
         return (os.environ.get("OPENROUTER_API_KEY") or "").strip()
 
     def startup_error(self):
@@ -86,6 +107,8 @@ class OpenRouterClient(LLMClient):
     def menu_status(self):
         """Title-bar line and whether it should draw as healthy."""
         if not self.api_key():
+            if runtime.in_browser():
+                return "OpenRouter: no API key (K)", False
             return "OpenRouter: no API key", False
         model = self.resolve_model() or "?"
         text = f"OpenRouter: {model}"
@@ -96,6 +119,8 @@ class OpenRouterClient(LLMClient):
     def picker_hint(self):
         """(subtitle, warn) for the L screen."""
         if not self.api_key():
+            if runtime.in_browser():
+                return "No key in this browser — K on the title", True
             return "OPENROUTER_API_KEY missing — press R", True
         return "OpenRouter — the key stays out of config", False
 
@@ -106,52 +131,89 @@ class OpenRouterClient(LLMClient):
         """Same signature as OllamaClient. `think` is ignored.
 
         Returns text, or None when the key is missing or the request fails.
+        Desktop only: this blocks on `requests`. The browser calls `achat`.
         """
         del think  # OpenRouter has no Ollama think flag; the parser strips tags.
+        model, missing = self._gate(tag)
+        if missing:
+            return None
+        payload = self._payload(model, messages, temperature, num_predict)
+        t0 = time.monotonic()
+        secret = self.api_key()
+        try:
+            body = self._post_chat(payload, timeout or self.timeout, schema, json_format)
+            return self._accept(body, model, t0, messages, tag)
+        except Exception as exc:
+            self._fail(exc, model, t0, tag, secret)
+            return None
+
+    async def achat(self, messages, json_format=False, temperature=0.9, num_predict=900,
+                    timeout=None, tag="chat", schema=None, think=False):
+        """Browser chat. Same fallbacks as `chat`, via `window.fetch`.
+
+        Returns text, or None when the key is missing or the request fails.
+        A missing key does not touch the network.
+        """
+        del think
+        model, missing = self._gate(tag)
+        if missing:
+            return None
+        payload = self._payload(model, messages, temperature, num_predict)
+        t0 = time.monotonic()
+        secret = self.api_key()
+        try:
+            body = await self._apost_chat(payload, timeout or self.timeout, schema, json_format)
+            return self._accept(body, model, t0, messages, tag)
+        except Exception as exc:
+            self._fail(exc, model, t0, tag, secret)
+            return None
+
+    def _gate(self, tag):
         model = self.resolve_model()
         missing = self.startup_error()
         if missing:
             TRACE.log("llm_error", tag=tag, provider=self.provider, model=model, error=missing)
-            return None
-        payload = {
+            return model, missing
+        return model, None
+
+    def _payload(self, model, messages, temperature, num_predict):
+        return {
             "model": model,
             "messages": messages,
             "temperature": temperature,
             "max_tokens": num_predict,
         }
-        t0 = time.monotonic()
-        secret = self.api_key()
-        try:
-            body = self._post_chat(payload, timeout or self.timeout, schema, json_format)
-            message = _choice_message(body)
-            content, thinking = _message_parts(message)
-            text = visible_reply(content, thinking)
-            ms = int((time.monotonic() - t0) * 1000)
-            diag = {
-                "provider": self.provider,
-                "model": model,
-                "raw": content if isinstance(content, str) else _as_text(content),
-                "thinking": thinking if isinstance(thinking, str) else "",
-                "text": text,
-                "latency_ms": ms,
-                "error": None,
-            }
-            self._store_diag(diag)
-            self.last_error = None
-            TRACE.log("llm", tag=tag, provider=self.provider, model=model, ms=ms,
-                      prompt=messages, response=text,
-                      raw_chars=len(diag["raw"]),
-                      thinking_chars=len(diag["thinking"]))
-            return text
-        except Exception as exc:
-            ms = int((time.monotonic() - t0) * 1000)
-            detail = error_detail(exc, secret)
-            self.last_error = f"chat failed: {detail}"
-            self._store_diag(self._empty_diag(model, self.last_error, ms))
-            print("[openrouter]", self.last_error)
-            TRACE.log("llm_error", tag=tag, provider=self.provider, model=model,
-                      ms=ms, error=detail)
-            return None
+
+    def _accept(self, body, model, started, messages, tag):
+        message = _choice_message(body)
+        content, thinking = _message_parts(message)
+        text = visible_reply(content, thinking)
+        ms = int((time.monotonic() - started) * 1000)
+        diag = {
+            "provider": self.provider,
+            "model": model,
+            "raw": content if isinstance(content, str) else _as_text(content),
+            "thinking": thinking if isinstance(thinking, str) else "",
+            "text": text,
+            "latency_ms": ms,
+            "error": None,
+        }
+        self._store_diag(diag)
+        self.last_error = None
+        TRACE.log("llm", tag=tag, provider=self.provider, model=model, ms=ms,
+                  prompt=messages, response=text,
+                  raw_chars=len(diag["raw"]),
+                  thinking_chars=len(diag["thinking"]))
+        return text
+
+    def _fail(self, exc, model, started, tag, secret):
+        ms = int((time.monotonic() - started) * 1000)
+        detail = error_detail(exc, secret)
+        self.last_error = f"chat failed: {detail}"
+        self._store_diag(self._empty_diag(model, self.last_error, ms))
+        print("[openrouter]", self.last_error)
+        TRACE.log("llm_error", tag=tag, provider=self.provider, model=model,
+                  ms=ms, error=detail)
 
     def _post_chat(self, payload, timeout, schema, json_format):
         attempts = _format_attempts(self._format_mode, schema, json_format)
@@ -178,6 +240,38 @@ class OpenRouterClient(LLMClient):
             return data
         if last is not None:
             last.raise_for_status()
+        raise RuntimeError("openrouter request was not sent")
+
+    async def _apost_chat(self, payload, timeout, schema, json_format):
+        """Same schema -> json_object -> plain ladder as `_post_chat`."""
+        attempts = _format_attempts(self._format_mode, schema, json_format)
+        last_status, last_text = None, ""
+        for mode in attempts:
+            body = _with_format(payload, schema, mode)
+            status, text = await openrouter_fetch.post_json(
+                self.base_url + "/chat/completions",
+                self._headers(),
+                json.dumps(body),
+                timeout,
+            )
+            last_status, last_text = status, text
+            rejected = status == 400 and mode != "plain" and format_rejected(_Text(text))
+            if rejected:
+                self._downgrade(mode)
+                continue
+            if status < 200 or status >= 300:
+                raise _http_error(status, text)
+            try:
+                data = json.loads(text) if text else {}
+            except ValueError as exc:
+                raise RuntimeError(f"openrouter returned non-JSON: {text[:200]}") from exc
+            if isinstance(data, dict) and data.get("error") and not data.get("choices"):
+                err = data["error"]
+                message = err.get("message") if isinstance(err, dict) else err
+                raise RuntimeError(str(message))
+            return data
+        if last_status is not None:
+            raise _http_error(last_status, last_text)
         raise RuntimeError("openrouter request was not sent")
 
     def _downgrade(self, mode):
@@ -220,6 +314,22 @@ def _with_format(payload, schema, mode):
     elif mode == "json_object":
         body["response_format"] = {"type": "json_object"}
     return body
+
+
+class _Text:
+    """Just enough of a response for `format_rejected` and `error_detail`."""
+
+    def __init__(self, text):
+        self.text = text or ""
+        self.status_code = 0
+
+
+def _http_error(status, text):
+    message = f"{status} Client Error: {(text or '')[:200]}"
+    err = RuntimeError(message)
+    err.response = _Text(text)
+    err.response.status_code = status
+    return err
 
 
 def _choice_message(body):

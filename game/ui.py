@@ -3,11 +3,14 @@
 Layout: dialogue box along the TOP (so it never covers the actors),
 Darkside-Detective-style bottom bar with inventory/stats/objective, and a
 centered choice panel when the Director offers dialogue options."""
+import os
 import queue
 
 import pygame
 
-from .settings import IH, IW
+from agent import runtime
+
+from .settings import ASSETS, IH, IW
 
 SPEAKER_COLORS = {
     "knight":   (168, 178, 194),
@@ -22,8 +25,15 @@ BAR_H = 26
 
 class Fonts:
     def __init__(self):
-        self.small = pygame.font.SysFont("Consolas", 9)
-        self.big = pygame.font.SysFont("Consolas", 14, bold=True)
+        # Consolas is a desktop face. The browser build packages VT323 and
+        # loads it by a path next to the rest of the art.
+        path = os.path.join(ASSETS, "fonts", "VT323-Regular.ttf")
+        if runtime.in_browser() and os.path.exists(path):
+            self.small = pygame.font.Font(path, 8)
+            self.big = pygame.font.Font(path, 16)
+        else:
+            self.small = pygame.font.SysFont("Consolas", 9)
+            self.big = pygame.font.SysFont("Consolas", 14, bold=True)
 
     def text(self, s, color, big=False):
         return (self.big if big else self.small).render(s, False, color)
